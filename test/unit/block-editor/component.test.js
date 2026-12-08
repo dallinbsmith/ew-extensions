@@ -695,6 +695,13 @@ describe('block editor sidebar workflow', () => {
     await flush();
     expect(calls[0][1].changes[0]).to.include({ type: 'changeList', from: null, to: null });
   });
+  it('adds a new item to an option-bound list with the first option, not placeholder text', async () => {
+    const values = [{ title: 'Light', value: 'light' }, { title: 'Dark', value: 'dark' }];
+    const list = { ...element._fields[0], type: 'list', items: [{ ...field, values }] };
+    element._changeList(list, null);
+    await flush();
+    expect(calls[0][1].changes[0]).to.include({ type: 'changeList', from: null, value: 'light' });
+  });
   it('expands rows without attempting canvas navigation', () => {
     element._isMulti = true;
     element._scrollToItem(0);
@@ -971,6 +978,37 @@ describe('block editor sidebar workflow', () => {
       element._actions.receiveLiveDocument({ html: heroHtml, selection: { blockIndex: 0 } });
       await element._reloadLibrary();
     };
+
+    it('renders model choices inline or from the options sheet and disables a missing list', async () => {
+      index = { data: [], options: { data: [{ blocks: 'hero', key: 'Tones', values: 'Warm=warm|Cool=cool' }] } };
+      library.resetBlockOptionsCache();
+      response = () => Response.json([{
+        ...model[0],
+        fields: [
+          {
+            component: 'select', name: 'title', label: 'Title', options: [{ name: 'Coffee', value: 'Coffee' }, { name: 'Tea', value: 'Tea' }], ew: { selector: 'h1' },
+          },
+          {
+            component: 'radio-group', name: 'link-text', label: 'Link text', ew: { selector: 'a', options: 'tones' },
+          },
+        ],
+      }]);
+      await selectHero();
+      const [title, link] = element._fields;
+      const picker = renderDom(element._renderField(title)).querySelector('nx-picker');
+      expect(picker).to.exist;
+      expect(title.values.map(({ value }) => value)).to.deep.equal(['Coffee', 'Tea']);
+      const radios = renderDom(element._renderField(link)).querySelectorAll('.ew-block-choice');
+      expect([...radios].map((radio) => radio.textContent.trim())).to.deep.equal(['Warm', 'Cool']);
+      expect(link.values.map(({ value }) => value)).to.deep.equal(['warm', 'cool']);
+      expect(link.readOnly).to.equal(false);
+      response = () => Response.json([{
+        ...model[0], fields: [{ component: 'select', name: 'title', label: 'Title', ew: { selector: 'h1', options: 'Missing' } }],
+      }]);
+      resetBlockModelCache();
+      await selectHero();
+      expect(element._fields[0]).to.include({ readOnly: true, error: 'Option list not found in the options sheet: Missing' });
+    });
 
     it('renders model description, placeholder and default as field settings', async () => {
       response = () => Response.json([{
@@ -1529,9 +1567,9 @@ describe('block editor sidebar workflow', () => {
 
   describe('library field settings', () => {
     const entry = (label, overrides) => [label.toLowerCase(), {
-      label, type: '', help: '', placeholder: '', default: '', ...overrides,
+      label, type: '', help: '', placeholder: '', default: '', options: '', ...overrides,
     }];
-    const show = (specs, schema = []) => {
+    const show = (specs, schema = [], options = [{ blocks: 'cards', key: 'Color', values: 'Red=red' }]) => {
       const next = structuredClone(snapshot(2));
       next.blocks[0].rows[0].cells[0].fields = specs.map(({ label, items, ...spec }, fieldIndex) => {
         const target = { ...fieldTarget, fieldIndex };
@@ -1547,7 +1585,7 @@ describe('block editor sidebar workflow', () => {
         key: `definition-${fieldIndex}`, label, rowIndex: 0, cellIndex: 0, fieldIndex, type, multiline,
         rowCount: 1, cellCount: 1, fieldCount: specs.length,
       }));
-      element._blockOptions = processBlockOptions([{ blocks: 'cards', key: 'Color', values: 'Red=red' }]);
+      element._blockOptions = processBlockOptions(options);
       element._fieldSchema = new Map(schema);
       return element._fields.map((current) => ({ field: current, doc: renderDom(element._renderField(current)) }));
     };
@@ -1651,6 +1689,134 @@ describe('block editor sidebar workflow', () => {
       expect(notes(image)).to.deep.equal(['Use 16:9']);
       expect(button.getAttribute('aria-describedby')).to.equal(`ew-block-field-${image.field.key}-help`);
       expect(image.doc.querySelector('[placeholder]')).to.equal(null);
+    });
+
+    describe('option lists', () => {
+      const OPTIONS = [
+        { blocks: 'cards', key: 'Color', values: 'Red=red' },
+        { blocks: 'cards', key: 'Sizes', values: 'Small=s|Medium=m|Large=l' },
+        { blocks: 'cards', key: 'Shades', values: 'Light=light|<b>Dark</b>=dark', type: 'radio' },
+      ];
+      const radios = ({ doc }) => [...doc.querySelectorAll('input[type="radio"]')];
+      const writes = () => calls.map(([, request]) => request.changes[0].value);
+      const hold = () => {
+        const apply = sdk.actions.applyChanges;
+        const gate = Promise.withResolvers();
+        sdk.actions.applyChanges = async (request) => { await gate.promise; return apply(request); };
+        return () => { gate.resolve(); sdk.actions.applyChanges = apply; };
+      };
+
+      it('binds any text field and each list item to a list, shown as a dropdown or labelled radios', () => {
+        const [size, shade, color, image, links] = show([
+          { label: 'Size', value: 'm', multiline: true },
+          { label: 'Shade', value: 'dark' },
+          { label: 'Color', value: 'red', optionKey: 'Color' },
+          { label: 'Image', type: 'image' },
+          { label: 'Links', type: 'list', items: [{ value: 'light' }, { value: 'dark', href: '/d' }] },
+        ], [
+          entry('Size', { options: 'Sizes', type: 'textarea' }),
+          entry('Shade', { options: 'Shades', help: 'Pick one', placeholder: 'Ignored' }),
+          entry('Color', { options: 'Nope', type: 'radio' }),
+          entry('Image', { options: 'Sizes' }),
+          entry('Links', { options: 'Shades' }),
+        ], OPTIONS);
+        expect([size, color].map((current) => [control(current).localName, current.field.values.at(-1).value]))
+          .to.deep.equal([['nx-picker', 'l'], ['nx-picker', 'red']]);
+        expect(image.doc.querySelector('nx-picker, [role="radiogroup"]')).to.equal(null);
+        const id = `ew-block-field-${shade.field.key}`;
+        const group = shade.doc.querySelector('[role="radiogroup"]');
+        expect(shade.doc.getElementById(group.getAttribute('aria-labelledby')).textContent).to.equal('Shade');
+        expect(group.getAttribute('aria-describedby')).to.equal(`${id}-help`);
+        expect(radios(shade).map((radio) => [radio.parentElement.textContent.trim(), radio.getAttribute('.value'),
+          radio.getAttribute('.checked')])).to.deep.equal([['Light', 'light', 'false'], ['<b>Dark</b>', 'dark', 'true']]);
+        expect(radios(shade)[0].id).to.equal(id);
+        expect(shade.doc.querySelector('b, [placeholder]')).to.equal(null);
+        expect(links.doc.querySelectorAll('[role="radiogroup"]')).to.have.length(2);
+        expect(links.doc.querySelector('input[type="url"]').getAttribute('.value')).to.equal('/d');
+      });
+
+      it('keeps an off-list value with a warning and commits only option values', async () => {
+        const [size, shade] = show([{ label: 'Size', value: 'S' }, { label: 'Shade', value: 'Dark' }], [
+          entry('Size', { options: 'Sizes' }), entry('Shade', { options: 'Shades' })], OPTIONS);
+        [[size, control(size)], [shade, shade.doc.querySelector('[role="radiogroup"]')]].forEach(([current, node]) => {
+          const warning = `ew-block-field-${current.field.key}-warning`;
+          expect(node.getAttribute('aria-describedby')).to.equal(warning);
+          expect(current.doc.getElementById(warning).textContent).to.include(`“${current.field.value}”`);
+        });
+        expect(control(size).getAttribute('.labelOverride')).to.equal('S');
+        expect(radios(shade).map((radio) => radio.getAttribute('.checked'))).to.deep.equal(['false', 'false']);
+        for (const value of ['Small', 'Free text', '']) {
+          // eslint-disable-next-line no-await-in-loop
+          expect(await element._commitText(size.field, value)).to.equal(null);
+        }
+        expect(element._session.drafts.size).to.equal(0);
+        await element._commitText(size.field, 'l');
+        expect(writes()).to.deep.equal(['l']);
+      });
+
+      it('resets the browser-checked radio to the rendered choice and commits the chosen value', async () => {
+        const [shade] = show([{ label: 'Shade', value: 'dark' }], [entry('Shade', { options: 'Shades' })], OPTIONS);
+        const inputs = radios(shade);
+        inputs.forEach((radio) => { radio.value = radio.getAttribute('.value'); });
+        inputs[0].checked = true;
+        const pending = element._chooseOption(shade.field, 'light', 'dark', { currentTarget: inputs[0] });
+        expect(inputs.map((radio) => radio.checked)).to.deep.equal([false, true]);
+        await pending;
+        expect(writes()).to.deep.equal(['light']);
+      });
+
+      it('keeps radios usable during a document operation and applies the queued choice after it', async () => {
+        const [title, shade, locked] = show([
+          { label: 'Title', value: 'Hello' }, { label: 'Shade', value: 'dark' },
+          { label: 'Locked', value: 'dark', readOnly: true },
+        ], [entry('Shade', { options: 'Shades' }), entry('Locked', { options: 'Shades' })], OPTIONS);
+        const release = hold();
+        try {
+          const saving = element._commitText(title.field, 'Edited');
+          await flush();
+          const busy = [title, shade, locked].map((current) => renderDom(element._renderField(current.field)));
+          expect(busy.map((doc) => doc.querySelector('.ew-block-field').getAttribute('?inert')))
+            .to.deep.equal(['true', 'false', 'false']);
+          expect(busy.slice(1).map((doc) => doc.querySelector('input').getAttribute('?disabled')))
+            .to.deep.equal(['false', 'true']);
+          const queued = element._commitText(shade.field, 'light');
+          release();
+          await Promise.all([saving, queued]);
+          expect(writes()).to.deep.equal(['Edited', 'light']);
+        } finally {
+          release();
+        }
+      });
+
+      it('drops a queued choice that the refreshed list no longer contains', async () => {
+        const [title, shade] = show([{ label: 'Title', value: 'Hello' }, { label: 'Shade', value: 'dark' }], [
+          entry('Shade', { options: 'Shades' })], OPTIONS);
+        const release = hold();
+        try {
+          const saving = element._commitText(title.field, 'Edited');
+          const queued = element._commitText(shade.field, 'light');
+          element._blockOptions = processBlockOptions([{ blocks: 'cards', key: 'Shades', values: 'Dark=dark' }]);
+          release();
+          expect(await queued).to.equal(null);
+          await saving;
+          expect(writes()).to.deep.equal(['Edited']);
+          expect([element._session.drafts.size, element._fieldError]).to.deep.equal([0, '']);
+        } finally {
+          release();
+        }
+      });
+
+      it('inerts the item controls of a multi-item block while a document operation runs', () => {
+        sdk.callback({ ...snapshot(), blocks: [{ ...block, rows: [...block.rows, ...block.rows] }] });
+        element._isMulti = true;
+        element._documentBusy = true;
+        const doc = renderDom(element._renderItems());
+        expect(doc.querySelector('.ew-block-items-header').getAttribute('?inert')).to.equal('true');
+        expect([...doc.querySelectorAll('.ew-block-multi-item')].map((item) => item.getAttribute('tabindex')))
+          .to.deep.equal(['-1', '-1']);
+        element._onItemKeydown({ altKey: true, key: 'ArrowDown', preventDefault() {} }, 0);
+        expect(calls).to.have.length(0);
+      });
     });
   });
 });

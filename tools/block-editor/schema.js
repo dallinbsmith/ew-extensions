@@ -1,7 +1,8 @@
 import { normalizeBlockName } from './fields.js';
 
-const SETTINGS = ['type', 'help', 'placeholder', 'default'];
-const TYPES = new Set(['text', 'textarea']);
+const SETTINGS = ['type', 'help', 'placeholder', 'default', 'options'];
+// `select` and `radio` only choose how a field with an option list is shown.
+const TYPES = new Set(['text', 'textarea', 'select', 'radio']);
 const SCALARS = new Set(['string', 'number', 'boolean']);
 
 const READERS = {
@@ -48,8 +49,9 @@ export function resolveFieldSchema(rows, name, variant) {
   const rules = rows.flatMap((row, index) => toRule(row, index, block, variants) ?? []).sort(compareRules);
   for (const { cells, label } of rules) {
     const key = labelKey(label);
-    const entry = schema.get(key)
-      ?? schema.set(key, { label, type: '', help: '', placeholder: '', default: '' }).get(key);
+    const entry = schema.get(key) ?? schema.set(key, {
+      label, type: '', help: '', placeholder: '', default: '', options: '',
+    }).get(key);
     for (const setting of SETTINGS) {
       const value = (READERS[setting] ?? String)(cells.get(setting) ?? '');
       if (value) entry[setting] = value;

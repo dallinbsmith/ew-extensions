@@ -98,14 +98,26 @@ export function isMultiBlockConfigured(rows, name) {
     && row.property?.toLowerCase().trim() === 'multi');
 }
 
+// Keyed by the parsed list, so a list's display type always comes from the row that won.
+const listDisplay = new WeakMap();
+const displayType = (value) => {
+  const type = `${value ?? ''}`.trim().toLowerCase();
+  return type === 'select' || type === 'radio' ? type : '';
+};
+
 export function processBlockOptions(data) {
   const map = new Map();
   (data || []).forEach((row) => {
-    if (!row.blocks || !row.key || !row.values) return;
+    if (!row?.blocks || !row.key || !row.values) return;
     const values = row.values.split('|').map((entry) => {
-      const [title, value] = entry.split('=').map((part) => part.trim());
-      return { title, value: value || title };
-    });
+      const at = entry.indexOf('=');
+      const [title = '', value = ''] = (at < 0 ? [entry] : [entry.slice(0, at), entry.slice(at + 1)])
+        .map((part) => part.trim());
+      return { title: title || value, value: value || title };
+    }).filter(({ value }) => value);
+    if (!values.length) return;
+    const type = displayType(row.type);
+    if (type) listDisplay.set(values, type);
     row.blocks.split(',').forEach((name) => {
       const key = normalizeForSlashMenu(name);
       if (!map.has(key)) map.set(key, new Map());
@@ -122,6 +134,19 @@ export function processBlockOptions(data) {
   const get = map.get.bind(map);
   map.get = (name) => get(normalizeForSlashMenu(name)) || get('all');
   return map;
+}
+
+/** The `fields` sheet type overrides the list's own display, except on the fallback from a broken binding. */
+export function resolveFieldOptions(options, { binding, optionKey, type } = {}) {
+  const lookup = (key) => {
+    const values = key?.trim() ? options?.get(normalizeForSlashMenu(key)) : undefined;
+    return values?.length ? values : undefined;
+  };
+  const bound = lookup(binding);
+  const values = bound ?? lookup(optionKey);
+  if (!values) return { values: undefined, optionDisplay: '' };
+  const override = bound || !binding?.trim() ? displayType(type) : '';
+  return { values, optionDisplay: override || listDisplay.get(values) || 'select' };
 }
 
 const fieldLayout = (field) => [field.type, field.tagName, field.href !== undefined];

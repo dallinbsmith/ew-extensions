@@ -140,9 +140,11 @@ function fieldElement(table, target) {
 // Keys each model field may use. Feature PRs extend these sets as they add support;
 // any other key keeps the field read-only rather than silently ignoring it.
 export const MODEL_FIELD_KEYS = new Set([
-  'component', 'name', 'label', 'valueType', 'description', 'placeholder', 'ew',
+  'component', 'name', 'label', 'valueType', 'description', 'placeholder', 'options', 'ew',
 ]);
-export const MODEL_FIELD_EW_KEYS = new Set(['selector', 'default']);
+export const MODEL_FIELD_EW_KEYS = new Set(['selector', 'default', 'options']);
+const MODEL_COMPONENTS = new Set(['text', 'textarea', 'reference', 'select', 'radio-group']);
+const CHOICE_COMPONENTS = new Set(['select', 'radio-group']);
 const DEFAULT_TYPES = new Set(['string', 'number', 'boolean']);
 const MODEL_FIELD_NAME = /^[a-zA-Z][a-zA-Z0-9-]*(?:_[a-zA-Z0-9-]+)?$/;
 
@@ -165,6 +167,37 @@ function modelFieldSchema(definition) {
       label: definition.label, type: '', help, placeholder: hint, default: fallback,
     },
   };
+}
+
+// UE `options` lists choices inline; `ew.options` names a list in the library options sheet instead.
+function modelFieldOptions(definition) {
+  const { options } = definition;
+  const key = definition.ew?.options;
+  const choice = CHOICE_COMPONENTS.has(definition.component);
+  if (!choice) {
+    return options === undefined && key === undefined
+      ? {} : { error: 'Model options need a select or radio-group component.' };
+  }
+  if ((options === undefined) === (key === undefined)) {
+    return { error: 'Choice fields need either options or ew.options, not both.' };
+  }
+  const optionDisplay = definition.component === 'radio-group' ? 'radio' : 'select';
+  if (key !== undefined) {
+    return typeof key === 'string' && key.trim()
+      ? { optionsKey: key.trim(), optionDisplay } : { error: 'Model ew.options must name an option list.' };
+  }
+  const values = Array.isArray(options) ? options.map((option) => {
+    if (typeof option?.name !== 'string' || typeof option.value !== 'string') return null;
+    const value = option.value.trim();
+    return value ? { title: option.name.trim() || value, value } : null;
+  }) : [];
+  if (!values.length || values.includes(null)) {
+    return { error: 'Model options must be a non-empty list of { name, value } text pairs.' };
+  }
+  if (new Set(values.map(({ value }) => value)).size !== values.length) {
+    return { error: 'Model option values must be unique.' };
+  }
+  return { values, optionDisplay };
 }
 
 function unsupportedModelSettings(definition) {
@@ -224,7 +257,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     if (names.indexOf(definition.name) !== names.lastIndexOf(definition.name)) {
       return invalid(`Model field names must be unique: ${definition.name}`);
     }
-    if (!['text', 'textarea', 'reference'].includes(definition.component)
+    if (!MODEL_COMPONENTS.has(definition.component)
       || (definition.valueType !== undefined && definition.valueType !== 'string')) {
       return invalid('This model component or valueType is not supported.');
     }
@@ -232,6 +265,8 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     if (unsupported.length) return invalid(`Unsupported model settings: ${unsupported.join(', ')}.`);
     const settings = modelFieldSchema(definition);
     if (settings.error) return invalid(settings.error);
+    const choices = modelFieldOptions(definition);
+    if (choices.error) return invalid(choices.error);
     const located = definition.ew?.selector;
     if (typeof located !== 'string' || !located.trim()) return invalid('Model fields need an ew.selector.');
     const attribute = located.match(/\[(src|alt|href)\]$/)?.[1];
@@ -253,7 +288,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     const link = field.href !== undefined && selected.matches('a');
     const compatible = definition.component === 'reference'
       ? image && attribute === 'src'
-      : (image && attribute === 'alt') || (link && attribute === 'href')
+      : (!choices.optionDisplay && ((image && attribute === 'alt') || (link && attribute === 'href')))
         || (!attribute && field.type === 'text');
     if (!compatible) return invalid('The model component and selected content or attribute do not match.');
     const property = { alt: 'alt', href: 'href' }[attribute] || 'value';
@@ -262,6 +297,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       key: `model-${model.id}-${definition.name}-${JSON.stringify(field.target)}`,
       name: definition.name,
       ...(settings.schema ? { schema: settings.schema } : {}),
+      ...choices,
       label: definition.label,
       modelField: true,
       itemIndex: multi ? itemIndex : undefined,
@@ -351,7 +387,7 @@ function applyChange(table, change) {
     const items = [...element.children];
     if (change.from === null) {
       const item = document.createElement('li');
-      item.textContent = 'New item';
+      item.textContent = typeof change.value === 'string' && change.value.trim() ? change.value : 'New item';
       element.append(item);
     } else {
       const moved = items.splice(change.from, 1)[0];

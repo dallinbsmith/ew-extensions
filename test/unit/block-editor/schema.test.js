@@ -2,7 +2,7 @@ import { expect } from '@esm-bundle/chai';
 import { resolveFieldSchema } from '../../../tools/block-editor/schema.js';
 
 const settings = (overrides = {}) => ({
-  label: 'Title', type: '', help: '', placeholder: '', default: '', ...overrides,
+  label: 'Title', type: '', help: '', placeholder: '', default: '', options: '', ...overrides,
 });
 const help = (rows, name = 'Hero', variant = '') => resolveFieldSchema(rows, name, variant).get('title')?.help;
 
@@ -70,5 +70,14 @@ describe('block editor field settings', () => {
     expect(schema.get('title')).to.deep.equal(settings({
       type: 'textarea', help: 'Named', placeholder: 'All', default: 'Dark',
     }));
+  });
+
+  it('reads the options binding and the select and radio display types', () => {
+    expect(resolveFieldSchema([
+      { block: 'all', field: 'Title', ' Options ': ' Shirt  Size ', type: 'textarea' },
+      { block: 'Hero', field: 'Title', type: ' RADIO ', options: ' ' },
+    ], 'Hero', '').get('title')).to.deep.equal(settings({ type: 'radio', options: 'Shirt  Size' }));
+    expect(resolveFieldSchema([{ block: 'Hero', field: 'Title', type: 'Select' }], 'Hero', '').get('title').type)
+      .to.equal('select');
   });
 });

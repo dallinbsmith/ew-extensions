@@ -146,6 +146,39 @@ describe('block editor live HTML replacement adapter', () => {
     expect(fields[8].error).to.include('same content property');
   });
 
+  it('maps select and radio-group options and rejects malformed or misplaced options', () => {
+    select();
+    const field = (name, extra) => ({
+      component: 'select', name, label: name, ew: { selector: 'a' }, ...extra,
+    });
+    const fields = resolveModelFields(latest(), {
+      id: 'cards',
+      ew: { version: 1 },
+      fields: [
+        field('inline', { options: [{ name: ' Left ', value: 'left' }, { name: '', value: 'right' }] }),
+        field('radios', { component: 'radio-group', ew: { selector: 'img[alt]', options: ' Sizes ' } }),
+        field('both', { options: [{ name: 'A', value: 'a' }], ew: { selector: 'a', options: 'Sizes' } }),
+        field('neither'),
+        field('blank', { options: [{ name: 'A', value: ' ' }] }),
+        field('dupes', { options: [{ name: 'A', value: 'a' }, { name: 'B', value: 'a' }] }),
+        { component: 'text', name: 'plain', label: 'Plain', options: [{ name: 'A', value: 'a' }], ew: { selector: 'a' } },
+        field('href', { options: [{ name: 'A', value: '/a' }], ew: { selector: 'a[href]' } }),
+      ],
+    });
+    expect(fields[0]).to.include({ optionDisplay: 'select', property: 'value', readOnly: false });
+    expect(fields[0].values).to.deep.equal([{ title: 'Left', value: 'left' }, { title: 'right', value: 'right' }]);
+    expect(fields[1].error).to.equal('The model component and selected content or attribute do not match.');
+    expect(fields.slice(2, 4).map(({ error }) => error)).to.deep.equal(Array(2).fill('Choice fields need either options or ew.options, not both.'));
+    expect(fields[4].error).to.equal('Model options must be a non-empty list of { name, value } text pairs.');
+    expect(fields[5].error).to.equal('Model option values must be unique.');
+    expect(fields[6].error).to.equal('Model options need a select or radio-group component.');
+    expect(fields[7].error).to.equal('The model component and selected content or attribute do not match.');
+    const [radios] = resolveModelFields(latest(), {
+      id: 'cards', ew: { version: 1 }, fields: [field('radios', { component: 'radio-group', ew: { selector: 'a', options: ' Sizes ' } })],
+    });
+    expect(radios).to.include({ optionDisplay: 'radio', optionsKey: 'Sizes', readOnly: false });
+  });
+
   it('maps description, placeholder and ew.default to field settings and rejects non-scalar values', () => {
     select();
     const fields = resolveModelFields(latest(), {
@@ -570,6 +603,11 @@ describe('block editor live HTML replacement adapter', () => {
     await apply({ type: 'changeList', target: target({ fieldIndex: 2 }), from: 0, to: 2 });
     await apply({ type: 'changeList', target: target({ fieldIndex: 2 }), from: 0, to: null });
     expect(new DOMParser().parseFromString(live, 'text/html').querySelector('ul').textContent).to.equal('New itemUpdated');
+  });
+  it('adds a list item with the supplied value', async () => {
+    select();
+    await apply({ type: 'changeList', target: target({ fieldIndex: 2 }), from: null, to: null, value: 'dark' });
+    expect([...new DOMParser().parseFromString(live, 'text/html').querySelectorAll('li')].at(-1).textContent).to.equal('dark');
   });
   it('supports variant, append, move and delete operations through live replacement', async () => {
     select();
