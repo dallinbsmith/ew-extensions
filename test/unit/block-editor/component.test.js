@@ -1819,4 +1819,178 @@ describe('block editor sidebar workflow', () => {
       });
     });
   });
+
+  describe('variant groups', () => {
+    const heroExample = (classes, metadata = fieldsMetadata('<p>Title</p><p>Body</p>')) => (
+      `<div class="${classes}"><div><div><p>Title</p><p>Body</p></div></div></div>${metadata}`);
+    let describeBlock;
+    let originalFetch;
+    let optionRows;
+    let fieldRows;
+    let templates;
+    let revision;
+
+    const show = (header, documentId = 'doc') => {
+      const selected = describeBlock({
+        html: `<table><tr><td>${header}</td></tr><tr><td><p>Hello</p><p>World</p></td></tr></table>`,
+      });
+      revision += 1;
+      sdk.callback({ ...snapshot(revision), documentId, blocks: [selected], selectedBlock: selected.target });
+    };
+    const load = async (header) => {
+      library.resetBlockLibraryCache();
+      show(header);
+      await element._reloadLibrary();
+    };
+    const view = () => renderDom(element._renderVariantPicker());
+    const writes = () => calls.filter(([action]) => action === 'applyChanges')
+      .map(([, request]) => request.changes[0].value);
+    const group = (name) => element._variantGroups.find((entry) => entry.name === name);
+    // Pickers send an option index or `none`; checkboxes report their new checked state.
+    const pick = (value, control = { focus() {} }, context = element._variantContext) => element._onGroupChange(
+      { currentTarget: control, detail: { value } }, group('Theme'), context,
+    );
+    const check = (token, checked, control = { checked, focus() {} }) => {
+      const layout = group('Layout');
+      const option = layout.options.find((entry) => entry.value === token);
+      return element._onGroupChange({ currentTarget: control }, layout, element._variantContext, option);
+    };
+
+    beforeEach(async () => {
+      ({ describeBlock } = await import('../../../tools/block-editor/document.js'));
+      revision = 1;
+      optionRows = [
+        { blocks: 'Hero, Cards', key: 'Variant: Theme', values: 'Dark=dark|Light=light' },
+        { blocks: 'hero', key: 'variant:Layout', values: 'Wide=wide|Tall=tall', type: 'many' },
+        { blocks: 'hero', key: 'variant: Broken', values: 'a,b' },
+        { blocks: 'hero', key: 'Color', values: 'Red=red' },
+      ];
+      fieldRows = [];
+      templates = heroExample('hero');
+      originalFetch = window.fetch;
+      window.fetch = async (url) => (url.endsWith('.json') ? Response.json({
+        data: [{ name: 'hero', path: `${window.location.origin}/fixture/hero.html` }],
+        options: { data: optionRows },
+        fields: { data: fieldRows },
+      }) : new Response(`<main><div>${templates}</div></main>`));
+      const actions = { ...sdk.actions, describeBlock: async (args) => describeBlock(args) };
+      library.configureLibrary(actions);
+      element._hashState = { org: 'org', site: 'site' };
+      element._actions = actions;
+    });
+    afterEach(() => {
+      window.fetch = originalFetch;
+      library.configureLibrary(sdk.actions);
+      library.resetBlockLibraryCache();
+    });
+
+    it('renders a control per group with conflicts, unusable and other tokens as notes', async () => {
+      await load('Hero (zeta, dark, light, wide)');
+      const doc = view();
+      expect(doc.querySelector('[aria-label="Block variant"]')).to.equal(null);
+      const theme = doc.querySelector('nx-picker[aria-label="Theme"]');
+      expect(theme.getAttribute('.value')).to.equal('conflict');
+      expect(doc.getElementById(theme.getAttribute('aria-describedby')).textContent).to.include('Theme: Dark, Light');
+      expect([...doc.querySelectorAll('fieldset label')].map((label) => [
+        label.textContent.trim(), label.querySelector('input').getAttribute('.checked'),
+      ])).to.deep.equal([['Wide', 'true'], ['Tall', 'false']]);
+      expect([...doc.querySelectorAll('.ew-block-variant-note')].map((note) => note.textContent.replace(/\s+/g, ' ').trim()))
+        .to.deep.equal([
+          'Broken',
+          'Unavailable tokens (commas and closing parentheses cannot be written): a,b=a,b',
+          'Other tokens (kept): zeta',
+        ]);
+      expect([...element._blockOptions.get('Hero').keys()]).to.deep.equal(['color']);
+    });
+
+    it('takes groups from model classes fields instead of the options sheet', async () => {
+      const options = [{ name: 'Wide', value: 'wide' }, { name: 'Tall', value: 'tall' }];
+      const libraryFetch = window.fetch;
+      window.fetch = async (url, init) => (String(url).endsWith('/model.json') ? Response.json([{
+        id: 'hero',
+        ew: { version: 1 },
+        fields: [
+          { component: 'select', name: 'classes', label: 'Theme', options: [{ name: 'Dark', value: 'dark' }, { name: '', value: 'light' }] },
+          { component: 'multiselect', name: 'classes_layout', label: 'Layout', options },
+          { component: 'text', name: 'classes_bad', label: 'Bad', options },
+        ],
+      }]) : libraryFetch(url, init));
+      resetBlockModelCache();
+      element._actions = { ...element._actions, codeOrigin: window.location.origin };
+      await load('Hero (dark)');
+      expect(element._variantGroups.map(({ name, type, options: list }) => [name, type, list.map(({ label }) => label)]))
+        .to.deep.equal([['Theme', 'one', ['Dark', 'light']], ['Layout', 'many', ['Wide', 'Tall']]]);
+      await check('tall', true);
+      expect(writes()).to.deep.equal(['dark, tall']);
+      resetBlockModelCache();
+    });
+
+    it('rewrites only the changed group, keeping other tokens in place, and skips unchanged sets', async () => {
+      await load('Hero (zeta, dark, wide)');
+      await pick('1');
+      await check('tall', true);
+      await check('wide', false);
+      await pick('none');
+      await pick('0');
+      await pick('length');
+      expect(writes()).to.deep.equal(['zeta, light, wide', 'zeta, dark, wide, tall', 'zeta, dark', 'zeta, wide']);
+    });
+
+    it('restores the control and writes nothing while busy or for a previous selection', async () => {
+      await load('Hero (dark)');
+      const picker = { value: '1' };
+      const box = { checked: true };
+      element._documentBusy = true;
+      await pick('1', picker);
+      await check('tall', true, box);
+      element._documentBusy = false;
+      expect([picker.value, box.checked]).to.deep.equal(['0', false]);
+      const previous = element._variantContext;
+      show('Hero (dark)', 'doc-2');
+      expect(element._variantGroups).to.deep.equal([]);
+      await element._reloadLibrary();
+      await pick('1', {}, previous);
+      expect(writes()).to.deep.equal([]);
+    });
+
+    it('refocuses after a successful write only when focus fell to the page body', async () => {
+      const control = document.createElement('button');
+      const other = document.createElement('input');
+      element.shadowRoot.append(control);
+      document.body.append(other);
+      const write = (result, moveTo) => async () => { (moveTo ?? control).focus(); control.blur(); return result; };
+      const run = async (result, moveTo) => {
+        control.focus();
+        await element._keepFocus(write(result, moveTo), () => control);
+        return document.activeElement === element ? element.shadowRoot.activeElement : document.activeElement;
+      };
+      expect([await run({}), await run({}, other), await run(null)])
+        .to.deep.equal([control, other, document.body]);
+      other.remove();
+    });
+
+    it('takes fields from the closest example, never offering Repair for its broken metadata', async () => {
+      fieldRows = [{ block: 'hero', variant: 'dark', field: 'Title', help: 'Dark help' }];
+      await load('Hero (dark, zeta)');
+      expect(element._fields.map(({ label, schema }) => [label, schema?.help]))
+        .to.deep.equal([['Title', 'Dark help'], ['Body', undefined]]);
+      expect(element._generateFieldsContext).to.equal(null);
+      templates = heroExample('hero', '');
+      await load('Hero (dark)');
+      expect(element._generateFieldsContext).to.include({ variant: 'dark', templateRowCount: null, blockPath: undefined });
+      templates = heroExample('hero', fieldsMetadata('<p>Title</p><p>Body</p>', '<p>Extra row</p>'));
+      await load('Hero (dark)');
+      expect([element._generateFieldsContext, element._fieldDefinitions, element._libraryError])
+        .to.deep.equal([null, [], '']);
+    });
+
+    it('keeps the single variant picker without groups, matching its value in any token order', async () => {
+      optionRows = [];
+      templates = heroExample('hero glow top');
+      await load('Hero (top, glow)');
+      expect(view().querySelector('[aria-label="Block variant"]').getAttribute('.value')).to.equal('glow, top');
+      await element._onVariantChange({ currentTarget: { focus() {} }, detail: { value: '' } });
+      expect(writes()).to.deep.equal(['']);
+    });
+  });
 });

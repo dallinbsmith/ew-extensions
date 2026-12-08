@@ -1,5 +1,6 @@
 import { normalizeBlockName } from './fields.js';
 import { getBlockTableHtml } from './library.js';
+import { splitTokens, variantGroup } from './schema.js';
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
@@ -144,6 +145,33 @@ export const MODEL_FIELD_KEYS = new Set([
 ]);
 export const MODEL_FIELD_EW_KEYS = new Set(['selector', 'default', 'options']);
 const MODEL_COMPONENTS = new Set(['text', 'textarea', 'reference', 'select', 'radio-group']);
+// UE `classes` fields write block variant tokens to the block header instead of content.
+const isClassesField = (definition) => /^classes(?:_|$)/.test(definition?.name ?? '');
+const CLASSES_KEYS = new Set(['component', 'name', 'label', 'description', 'options']);
+
+function classesGroup(definition) {
+  if (!['select', 'multiselect'].includes(definition.component)) {
+    return { error: 'Model classes fields need a select or multiselect component.' };
+  }
+  const unsupported = Object.keys(definition).filter((key) => !CLASSES_KEYS.has(key));
+  if (unsupported.length) return { error: `Unsupported model settings for classes: ${unsupported.join(', ')}.` };
+  const { options } = definition;
+  const valid = Array.isArray(options) && options.length && options.every((option) => (
+    typeof option?.name === 'string' && typeof option.value === 'string'));
+  if (!valid) return { error: 'Model options must be a non-empty list of { name, value } text pairs.' };
+  const type = definition.component === 'multiselect' ? 'many' : 'one';
+  const group = variantGroup(definition.label.trim(), type, options.map((option) => ({
+    value: option.value.trim(), label: option.name.trim() || option.value.trim(),
+  })));
+  return group ? { group } : { error: 'Model classes options need at least one value.' };
+}
+
+/** Variant groups from valid `classes` fields; invalid ones are reported as fields by resolveModelFields. */
+export function modelVariantGroups(model) {
+  return (model?.fields ?? []).filter((definition) => (
+    isClassesField(definition) && typeof definition.label === 'string' && definition.label.trim()))
+    .map((definition) => classesGroup(definition).group).filter(Boolean);
+}
 const CHOICE_COMPONENTS = new Set(['select', 'radio-group']);
 const DEFAULT_TYPES = new Set(['string', 'number', 'boolean']);
 const MODEL_FIELD_NAME = /^[a-zA-Z][a-zA-Z0-9-]*(?:_[a-zA-Z0-9-]+)?$/;
@@ -237,7 +265,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
   });
   const names = model.fields.map((definition) => definition?.name);
   const scopes = multi ? [...root.children] : [root];
-  const fields = scopes.flatMap((scope, itemIndex) => model.fields.map((definition, index) => {
+  const fields = scopes.flatMap((scope, itemIndex) => model.fields.flatMap((definition, index) => {
     const invalid = (error) => ({
       key: `model-${model.id}-${multi ? `${itemIndex}-` : ''}${index}`,
       label: typeof definition?.label === 'string' ? definition.label : `Field ${index + 1}`,
@@ -256,6 +284,10 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     }
     if (names.indexOf(definition.name) !== names.lastIndexOf(definition.name)) {
       return invalid(`Model field names must be unique: ${definition.name}`);
+    }
+    if (isClassesField(definition)) {
+      const { error } = classesGroup(definition);
+      return error && !itemIndex ? invalid(error) : [];
     }
     if (!MODEL_COMPONENTS.has(definition.component)
       || (definition.valueType !== undefined && definition.valueType !== 'string')) {
@@ -410,7 +442,8 @@ function writeTable(element, table, change) {
     const { name, variant } = describeBlock({ html: table.outerHTML });
     element.className = [
       normalizeBlockName(name).replaceAll(' ', '-'),
-      ...variant.split(',').map((v) => v.trim()).filter(Boolean),
+      // One class per token with inner spaces hyphenated, like EDS: `Columns (fullsize center)` → `fullsize-center`.
+      ...splitTokens(variant).map((token) => token.replace(/\s+/g, '-')),
     ].join(' ');
   }
   element.replaceChildren(...[...table.rows].slice(1).map((row) => {

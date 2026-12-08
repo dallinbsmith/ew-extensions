@@ -1,6 +1,6 @@
 import { expect } from '@esm-bundle/chai';
 import {
-  createDocumentActions, describeBlock, MAX_IMAGE_BYTES, resolveModelFields,
+  createDocumentActions, describeBlock, MAX_IMAGE_BYTES, modelVariantGroups, resolveModelFields,
 } from '../../../tools/block-editor/document.js';
 import { EditorSession } from '../../../tools/block-editor/fields.js';
 import { configureLibrary, loadBlockLibrary, resetBlockLibraryCache } from '../../../tools/block-editor/library.js';
@@ -144,6 +144,35 @@ describe('block editor live HTML replacement adapter', () => {
     expect(fields[3].error).to.include('Invalid selector');
     expect(fields[7].error).to.include('same content property');
     expect(fields[8].error).to.include('same content property');
+  });
+
+  it('turns valid classes fields into variant groups and reports invalid ones once as fields', () => {
+    select();
+    const options = [{ name: 'Dark', value: 'dark' }, { name: 'Odd', value: 'a,b' }];
+    const model = {
+      id: 'cards',
+      ew: { version: 1 },
+      fields: [
+        { component: 'select', name: 'classes', label: ' Theme ', options },
+        { component: 'multiselect', name: 'classes_size', label: 'Size', options: [{ name: 'S', value: 's' }] },
+        { component: 'select', name: 'classes_x', label: 'X', options, ew: { selector: 'a' } },
+        { component: 'select', name: 'classes_y', label: 'Y', options: [] },
+        { component: 'select', name: 'classic', label: 'Classic', options, ew: { selector: 'a' } },
+      ],
+    };
+    expect(modelVariantGroups(model)).to.deep.equal([
+      {
+        name: 'Theme', type: 'one', options: [{ value: 'dark', label: 'Dark' }], unusable: [{ value: 'a,b', label: 'Odd' }],
+      },
+      {
+        name: 'Size', type: 'many', options: [{ value: 's', label: 'S' }], unusable: [],
+      },
+    ]);
+    expect(resolveModelFields(latest(), model).map(({ label, error }) => [label, error])).to.deep.equal([
+      ['X', 'Unsupported model settings for classes: ew.'],
+      ['Y', 'Model options must be a non-empty list of { name, value } text pairs.'],
+      ['Classic', ''],
+    ]);
   });
 
   it('maps select and radio-group options and rejects malformed or misplaced options', () => {
@@ -830,5 +859,35 @@ describe('block editor live HTML replacement adapter', () => {
     release(new Response(JSON.stringify({ source: { contentUrl: 'https://content.da.live/new.png' } })));
     await expectError(disposed, 'WRONG_DOCUMENT');
     expect(calls).to.have.length(0);
+  });
+  describe('variant header writer', () => {
+    const parsed = () => new DOMParser().parseFromString(live, 'text/html');
+    const setVariant = (value) => apply({ type: 'setBlockVariant', target: latest().selectedBlock, value });
+
+    it('writes Name (a, b) on a table, keeping an opening parenthesis, and Name when cleared', async () => {
+      live = `<main><div><table><tbody><tr><td>Hero (dark)</td></tr><tr><td><p>Hero body</p></td></tr></tbody></table>
+        <table><tbody><tr><td>Other (x, y)</td></tr><tr><td><p>Other body</p></td></tr></tbody></table></div></main>`;
+      select();
+      const headers = () => [...parsed().querySelectorAll('table')].map((table) => table.rows[0].textContent);
+      await setVariant('a(b, wide');
+      expect(headers()).to.deep.equal(['Hero (a(b, wide)', 'Other (x, y)']);
+      expect(latest().blocks[0].variant).to.equal('a(b, wide');
+      await setVariant('');
+      expect(headers()).to.deep.equal(['Hero', 'Other (x, y)']);
+      expect(parsed().querySelector('table p').textContent).to.equal('Hero body');
+    });
+
+    it('writes one class per token on a div block, hyphenating multi-word tokens like EDS', async () => {
+      select();
+      const block = () => parsed().querySelector('main > div > div[class]');
+      const rows = () => [...block().children].map((row) => row.outerHTML);
+      const body = rows();
+      await setVariant('compact, Text  Start');
+      expect(block().className).to.equal('cards compact Text-Start');
+      expect(latest().blocks[0].variant).to.equal('compact, Text-Start');
+      await setVariant('');
+      expect(block().className).to.equal('cards');
+      expect(rows()).to.deep.equal(body);
+    });
   });
 });

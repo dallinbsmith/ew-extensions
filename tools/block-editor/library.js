@@ -1,8 +1,9 @@
 import { config as libraryConfig } from './config.js';
 import {
-  normalizeBlockName, normalizeVariant, isMultiBlockConfigured,
+  normalizeBlockName, isMultiBlockConfigured,
   buildBlockFieldDefinitions, resolveBlockFields, blockFieldStructure,
 } from './fields.js';
+import { tokenKeys } from './schema.js';
 
 const libraries = new Map();
 const descriptions = new WeakMap();
@@ -170,6 +171,15 @@ export const resetBlockOptionsCache = resetBlockLibraryCache;
 const blockTables = (item) => (item.dom.tagName === 'TABLE' ? [item.dom]
   : [...item.dom.children].filter((child) => child.tagName === 'TABLE'));
 
+// fieldFit: 3 fields fit, 2 fields built, 1 fields metadata broken, 0 no fields metadata.
+// Indexed by fieldFit: a fallback example with broken metadata ranks below one without any.
+const FALLBACK_FIT = [1, 0, 2, 3];
+
+function outranks(rank, other) {
+  const index = rank.findIndex((value, i) => value !== other[i]);
+  return index >= 0 && rank[index] > other[index];
+}
+
 function fieldFit(candidate, { block, multi }) {
   if (!('fields' in candidate.item)) return 0;
   let definitions;
@@ -197,10 +207,17 @@ export async function getBlockFieldTemplate(blocks, name, variant, actions, sele
       }
       return { ...candidate, template: await cache.get(html) };
     }));
-  return candidates.filter(({ template }) => normalizeBlockName(template.name) === normalizeBlockName(name)
-    && normalizeVariant(template.variant) === normalizeVariant(variant))
-    .map((candidate) => ({ candidate, fit: fieldFit(candidate, selection) }))
-    .reduce((best, entry) => (!best || entry.fit > best.fit ? entry : best), null)?.candidate || null;
+  const wanted = new Set(tokenKeys(variant));
+  const best = candidates.reduce((top, candidate) => {
+    if (normalizeBlockName(candidate.template.name) !== normalizeBlockName(name)) return top;
+    const keys = tokenKeys(candidate.template.variant);
+    if (!keys.every((key) => wanted.has(key))) return top;
+    const fit = fieldFit(candidate, selection);
+    const rank = keys.length === wanted.size ? [1, fit, 0] : [0, FALLBACK_FIT[fit], keys.length];
+    return !top || outranks(rank, top.rank) ? { candidate, rank } : top;
+  }, null);
+  if (!best) return null;
+  return best.rank[0] ? best.candidate : { ...best.candidate, fallback: true };
 }
 
 export async function getBlockVariantOptions(blocks, name) {

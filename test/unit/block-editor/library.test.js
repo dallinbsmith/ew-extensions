@@ -436,3 +436,61 @@ describe('block editor configuration', () => {
     expect(() => getConfig('?library=javascript%3Aalert(1)', 'localhost')).to.throw();
   });
 });
+
+describe('block editor closest-example field template', () => {
+  const picture = '<picture><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></picture>';
+  const describer = { describeBlock: async (args) => describeBlock(args) };
+  const meta = (...rows) => `<div class="library-metadata"><div><div>fields</div><div><table>
+    <tr><td>Fields</td></tr>${rows.map((entry) => `<tr><td>${entry}</td></tr>`).join('')}</table></div></div></div>`;
+  // Field fit for an image block: none 0, broken 1, video 2 (built, does not fit), image 3.
+  const METADATA = {
+    none: '',
+    broken: meta('<p>Title</p><p>Image</p>', '<p>Extra row</p>'),
+    video: meta('<p>Title</p><p>Video</p>'),
+    image: meta('<p>Title</p><p>Image</p>'),
+  };
+  const example = (classes, id, kind = 'image') => `<div class="${classes}"><div><div><p>${id}</p>${
+    kind === 'video' ? '<p><a href="https://example.com/v.mp4">Video</a></p>' : picture}</div></div></div>${METADATA[kind]}`;
+  const library = (path, examples) => ({
+    path, loadVariants: Promise.resolve(parseVariants(`<main><div>${examples.join('')}</div></main>`, `https://example.com${path}`)),
+  });
+  const pick = async (examples, variant, blocks = [library('/library/hero', examples)]) => {
+    const block = describeBlock({
+      html: `<table><tr><td>${variant ? `hero (${variant})` : 'hero'}</td></tr><tr><td><p>Title</p>${picture}</td></tr></table>`,
+    });
+    const match = await getBlockFieldTemplate(blocks, 'Hero', variant, describer, { block });
+    return match && `${match.template.rows[0].cells[0].fields[0].value}${match.fallback ? ' (fallback)' : ''}`;
+  };
+
+  it('prefers the exact token set by field fit, then library order, over any fallback', async () => {
+    expect(await pick([example('hero', 'Base'), example('hero top glow', 'Exact', 'video')], 'glow, Top, top'))
+      .to.equal('Exact');
+    expect(await pick([example('hero dark', 'Video', 'video'), example('hero dark', 'Image')], 'dark')).to.equal('Image');
+    expect(await pick([example('hero dark', 'First'), example('hero dark', 'Second')], 'dark')).to.equal('First');
+    expect(await pick([example('hero dark', 'Dark'), example('hero', 'Base')], '')).to.equal('Base');
+  });
+
+  it('falls back to the example whose tokens are all on the block, by fit 3 > 2 > 0 > 1, then unique tokens', async () => {
+    const fits = [example('hero', 'Fit 0', 'none'), example('hero a', 'Fit 1', 'broken'),
+      example('hero b', 'Fit 2', 'video'), example('hero c', 'Fit 3')];
+    const cases = [
+      [fits, 'a, b, c, d', 'Fit 3'],
+      [fits.slice(0, 3), 'a, b, c, d', 'Fit 2'],
+      [[fits[1], fits[0]], 'a, b, c, d', 'Fit 0'],
+      [[fits[1]], 'a, d', 'Fit 1'],
+      [[example('hero dark dark Dark', 'Aliases'), example('hero dark wide', 'Two'), example('hero wide', 'One')],
+        'dark, wide, tall', 'Two'],
+      [[example('hero wide', 'Wide'), example('hero dark', 'Dark')], 'dark, wide, tall', 'Wide'],
+      [[example('hero dark glow', 'Glow'), example('hero', 'Base', 'none')], 'dark', 'Base'],
+      [[example('hero -', 'Dash')], '-, dark', 'Dash'],
+    ];
+    const picked = await Promise.all(cases.map(([examples, variant]) => pick(examples, variant)));
+    expect(picked).to.deep.equal(cases.map(([, , id]) => `${id} (fallback)`));
+  });
+
+  it('returns null when no example of the block qualifies', async () => {
+    expect(await pick([example('hero glow', 'Glow')], '')).to.equal(null);
+    expect(await pick([example('hero -', 'Dash')], 'dark')).to.equal(null);
+    expect(await pick([], 'dark', [library('/library/cards', [example('cards', 'Cards')])])).to.equal(null);
+  });
+});
