@@ -1,25 +1,27 @@
+import {
+  attachRowLayout, isIgnoredLabel, mapBlockRows, matchFieldCount, pageRowKey,
+} from './rows.js';
+
 export const normalizeBlockName = (name) => (name || '').toLowerCase().replace(/[\s_-]+/g, ' ').trim();
 export const normalizeVariant = (value) => (value || '').split(',').map(normalizeBlockName).sort().join(',');
 export const normalizeForSlashMenu = (value) => value?.toLowerCase().trim().replace(/\s+/g, '-');
 export const targetKey = (target) => JSON.stringify(target);
 export const sameTarget = (a, b) => !!a && !!b && a.attribute === b.attribute && a.index === b.index;
 
-export function matchFieldCount(fields, count) {
-  if (fields.length === count) return fields;
-  const content = fields.filter((field) => field.type !== 'text' || field.value);
-  return content.length === count && content.every((field) => field.type === 'image') ? content : fields;
-}
-
-export function blockFieldStructure(block, { multi = false } = {}) {
-  const rows = block?.rows || [];
-  return JSON.stringify((multi ? rows.slice(0, 1) : rows).map((row) => row.cells.map((cell) => {
+export function blockFieldStructure(block, { multi = false, includeRowKeys = false } = {}) {
+  const rows = multi ? (block?.rows || []).slice(0, 1) : block?.rows || [];
+  const shape = rows.map((row) => row.cells.map((cell) => {
     const types = cell.fields.map((field) => field.type);
     const images = cell.fields.filter((field) => field.type === 'image').length;
     return [types, images ? matchFieldCount(cell.fields, images).map((field) => field.type) : null];
-  })));
+  }));
+  // Row keys are opt-in invalidation cues for optional-row templates, not row identity.
+  return JSON.stringify(includeRowKeys ? [shape, rows.map(pageRowKey)] : shape);
 }
 
-export function buildBlockFieldDefinitions(match, { multi = false, includeIgnored = false } = {}) {
+export function buildBlockFieldDefinitions(match, {
+  multi = false, includeIgnored = false, isOptional,
+} = {}) {
   if (!match || !('fields' in match.item)) return [];
   const { item, template } = match;
   const rows = item.fields?.rows;
@@ -32,18 +34,25 @@ export function buildBlockFieldDefinitions(match, { multi = false, includeIgnore
       : 'Block fields metadata rows do not match the library template.');
   }
   const definitions = [];
+  const layoutRows = [];
   [...rows].slice(1).forEach((row, rowIndex) => {
     const templateRow = template.rows[rowIndex];
     if (row.cells.length !== templateRow.cells.length) {
       throw new Error('Block fields metadata cells do not match the library template.');
     }
+    const layoutRow = {
+      index: rowIndex, cells: [], definitions: [], template: templateRow,
+    };
+    layoutRows.push(layoutRow);
     [...row.cells].forEach((cell, cellIndex) => {
       const labels = cell.children.length
         ? [...cell.children].map((el) => el.textContent.trim()) : [cell.textContent.trim()];
       const fields = matchFieldCount(templateRow.cells[cellIndex].fields, labels.length);
       if (labels.length !== fields.length) throw new Error('Block field names do not match the library template content.');
+      layoutRow.cells.push({ labels, fields });
       labels.forEach((label, fieldIndex) => {
-        if (!includeIgnored && (!label || label.toUpperCase() === 'IGNORE')) return;
+        if (!includeIgnored && isIgnoredLabel(label)) return;
+        layoutRow.definitions.push(definitions.length);
         definitions.push({
           key: `${rowIndex}-${cellIndex}-${fieldIndex}`,
           label,
@@ -61,11 +70,51 @@ export function buildBlockFieldDefinitions(match, { multi = false, includeIgnore
       });
     });
   });
+  if (!multi && typeof isOptional === 'function') attachRowLayout(definitions, layoutRows, isOptional);
   return definitions;
+}
+
+const ROW_ERRORS = {
+  invalid: 'This row is missing or cannot be told apart from similar rows in the selected block.',
+};
+
+function resolveMappedFields(block, definitions, map) {
+  return definitions.flatMap((definition) => {
+    if (map.absent.has(definition.rowIndex)) return [];
+    const pageRowIndex = map.bindings.has(definition.rowIndex) ? map.bindings.get(definition.rowIndex) : null;
+    const row = pageRowIndex === null ? undefined : block.rows[pageRowIndex];
+    const cell = row?.cells[definition.cellIndex];
+    const fields = matchFieldCount(cell?.fields || [], definition.fieldCount);
+    const field = fields[definition.fieldIndex];
+    const matches = !!row && row.cells.length === definition.cellCount
+      && fields.length >= definition.fieldCount && field?.type === definition.type;
+    let error = '';
+    if (!row) error = ROW_ERRORS.invalid;
+    else if (!matches) error = 'This field does not match the selected block structure.';
+    return [{
+      ...definition,
+      ...(matches ? field : { value: '', readOnly: true }),
+      key: matches && field.target ? targetKey(field.target) : `row-${definition.key}`,
+      target: matches ? field.target : null,
+      itemIndex: undefined,
+      multiline: definition.multiline || field?.multiline,
+      items: matches && field.type === 'list' ? (field.items || []).map((entry, index) => ({
+        ...entry,
+        key: entry.target ? targetKey(entry.target) : `row-${definition.key}-item-${index}`,
+        label: `Item ${index + 1}`,
+        multiline: entry.multiline || definition.itemMultiline?.[index] || definition.itemMultiline?.[0],
+      })) : [],
+      error,
+      pageRowIndex,
+      rowStatus: row ? 'present' : 'invalid',
+    }];
+  });
 }
 
 export function resolveBlockFields(block, definitions, { itemIndex = 0 } = {}) {
   if (!block) return [];
+  const map = mapBlockRows(block, definitions);
+  if (map) return resolveMappedFields(block, definitions, map);
   return definitions.map((definition) => {
     const rowIndex = definition.multi ? itemIndex : definition.rowIndex;
     const row = block.rows[rowIndex];

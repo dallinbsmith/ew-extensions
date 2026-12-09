@@ -1,8 +1,12 @@
 import { expect } from '@esm-bundle/chai';
 import {
-  buildBlockFieldDefinitions, resolveBlockFields, matchFieldCount, isMultiBlockConfigured,
+  buildBlockFieldDefinitions, resolveBlockFields, isMultiBlockConfigured,
   processBlockOptions, EditorSession, sameTarget, blockFieldStructure, resolveFieldOptions,
 } from '../../../tools/block-editor/fields.js';
+import {
+  matchFieldCount, mapBlockRows, planRowInsertion, planRowRemoval,
+} from '../../../tools/block-editor/rows.js';
+import { describeBlock } from '../../../tools/block-editor/document.js';
 
 const blockTarget = { attribute: 'data-block-index', index: 10 };
 const target = { ...blockTarget, rowIndex: 0, cellIndex: 0, fieldIndex: 0 };
@@ -460,5 +464,133 @@ describe('option lists for any field', () => {
     expect(pick(rows, { binding: 'Nope' })).to.deep.equal(none);
     expect(resolveFieldOptions(undefined, { optionKey: 'Color' })).to.deep.equal(none);
     expect(resolveFieldOptions(new Map([['color', []]]), { optionKey: 'Color' })).to.deep.equal(none);
+  });
+});
+
+describe('block editor optional rows', () => {
+  const cells = (entry) => (Array.isArray(entry) ? entry : [entry]);
+  const trs = (rows) => rows.map((entry) => `<tr>${cells(entry).map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('');
+  const tableHtml = (rows, name = 'hero') => `<table><tr><td>${name}</td></tr>${trs(rows)}</table>`;
+  const page = (rows, name) => describeBlock({ html: tableHtml(rows, name) });
+  const define = (templateRows, labels, optional, name) => buildBlockFieldDefinitions({
+    template: page(templateRows, name),
+    item: { fields: metadata(`<tr><td>Fields</td></tr>${trs(labels)}`) },
+  }, { isOptional: (label) => optional.includes(label.toLowerCase()) });
+  const sorted = (set) => [...set].sort((a, b) => a - b);
+  const rowMap = (rows, definitions = hero()) => {
+    const map = mapBlockRows(page(rows), definitions);
+    return [Object.fromEntries(map.bindings), sorted(map.absent), sorted(map.invalid), sorted(map.extras)];
+  };
+  const picture = '<picture><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></picture>';
+  const lossy = 'Do not <a href="/scale">scale</a> images';
+  const HERO = ['<h1>Headline</h1>', ['scale', '1'], ['theme color', 'dark'], ['align', 'left']];
+  const HERO_FIELDS = ['Headline', ['IGNORE', 'Scale'], ['', 'Theme'], ['IGNORE', 'Align']];
+  const hero = () => define(HERO, HERO_FIELDS, ['scale', 'theme']);
+
+  it('maps keyed and positional template rows to page rows', () => {
+    const cases = [
+      ['complete', ['<h1>H</h1>', ['scale', '2'], ['theme color', 'x'], ['align', 'c']], [{ 0: 0, 1: 1, 2: 2, 3: 3 }, [], [], []]],
+      ['reordered keys', ['<h1>H</h1>', ['align', 'c'], ['scale', '2']], [{ 0: 0, 1: 2, 3: 1 }, [2], [], []]],
+      ['normalized keys', ['<h1>H</h1>', ['  Theme \n COLOR ', 'x'], ['ALIGN', 'c']], [{ 0: 0, 2: 1, 3: 2 }, [1], [], []]],
+      ['punctuated key', ['<h1>H</h1>', ['theme-color', 'x'], ['align', 'c']], [{ 0: 0, 3: 2 }, [1, 2], [], [1]]],
+      ['"key: value" line', ['<h1>H</h1>', ['align', 'c'], '<p>scale: 2</p>'], [{ 0: 0, 3: 1 }, [1, 2], [], [2]]],
+      ['other shape', ['<h1>H</h1>', ['a', 'b', 'c'], ['align', 'c']], [{ 0: 0, 3: 2 }, [1, 2], [], [1]]],
+      ['missing required key', ['<h1>H</h1>', ['scale', '2']], [{ 0: 0, 1: 1 }, [2], [3], []]],
+      ['duplicate key', ['<h1>H</h1>', ['scale', '1'], ['Scale', '2'], ['align', 'c']], [{ 0: 0, 1: 1, 3: 3 }, [2], [], [2]]],
+      ['malformed first', ['<h1>H</h1>', ['scale', picture], ['scale', '2'], ['align', 'c']],
+        [{ 0: 0, 1: 1, 3: 3 }, [2], [], [2]]],
+      ['key cell around a link', ['<h1>H</h1>', [lossy, 'x'], ['align', 'c']], [{ 0: 0, 3: 2 }, [1, 2], [], [1]]],
+    ];
+    cases.forEach(([name, rows, expected]) => expect(rowMap(rows), name).to.deep.equal(expected));
+  });
+
+  it('aligns positional rows only when exactly one binding is best, around keyed and required anchors', () => {
+    const paragraphs = define(['<p>I</p>', '<p>B</p>', '<p>N</p>'], ['Intro', 'Body', 'Note'], ['intro', 'note']);
+    const local = define(['<p>I</p>', '<p>N</p>', ['align', 'l'], '<p>C</p>'],
+      ['Intro', 'Note', ['IGNORE', 'Align'], 'Caption'], ['intro', 'note']);
+    const anchored = define(['<p>1</p>', '<p>2</p>', ['L', 'V'], picture],
+      ['First', 'Second', ['Pair label', 'Pair'], 'Photo'], ['first', 'second']);
+    const displacing = define(['<p>A</p>', ['b', 'B'], ['1', '2', '3']], ['A', ['B type', 'B'], ['C1', 'C2', 'C3']], ['b']);
+    const skips = define(['<p>A</p>', ['b', 'B']], ['A', ['B type', 'B']], ['a']);
+    const authorable = define(['<h1>H</h1>', ['Size', 'L'], ['align', 'l']],
+      ['Headline', ['Size label', 'Size'], ['IGNORE', 'Align']], ['size']);
+    const templatedLink = define(['<h1>H</h1>', [lossy, '1'], ['align', 'l']],
+      ['Headline', ['IGNORE', 'Scale'], ['IGNORE', 'Align']], ['scale']);
+    const cases = [
+      [paragraphs, ['<p>a</p>', '<p>b</p>'], [{}, [], [0, 1, 2], [0, 1]]],
+      [paragraphs, ['<p>only</p>'], [{ 1: 0 }, [0, 2], [], []]],
+      [local, ['<p>x</p>', ['align', 'c'], '<p>c</p>'], [{ 2: 1, 3: 2 }, [], [0, 1], [0]]],
+      [anchored, ['<p>x</p>', ['N', 'A'], picture], [{ 2: 1, 3: 2 }, [], [0, 1], [0]]],
+      [displacing, [['x', 'y'], '<p>a</p>', ['p', 'q', 'r']], [{ 0: 1, 2: 2 }, [1], [], [0]]],
+      [skips, [['x', 'y', 'z'], ['c', 'd']], [{ 1: 1 }, [0], [], [0]]],
+      [authorable, ['<h1>H</h1>', ['Weight', 'B'], ['align', 'l']], [{ 0: 0, 1: 1, 2: 2 }, [], [], []]],
+      [authorable, ['<h1>H</h1>', ['align', 'l'], ['Size', 'L']], [{ 0: 0, 2: 1 }, [1], [], [2]]],
+      [templatedLink, ['<h1>H</h1>', [lossy, '2'], ['align', 'l']], [{ 0: 0, 1: 1, 2: 2 }, [], [], []]],
+    ];
+    cases.forEach(([definitions, rows, expected], index) => expect(rowMap(rows, definitions), `${index}`)
+      .to.deep.equal(expected));
+  });
+
+  it('isolates duplicate template keys and keeps Form intro and disclaimer slots apart', () => {
+    const duplicated = define(['<h1>H</h1>', ['scale', '1'], ['scale', '2'], ['align', 'l']],
+      ['Headline', ['IGNORE', 'Scale'], ['IGNORE', 'Scale two'], ['IGNORE', 'Align']], ['scale', 'scale two']);
+    expect(rowMap(['<h1>H</h1>', ['scale', '5'], ['align', 'l']], duplicated))
+      .to.deep.equal([{ 0: 0, 3: 2 }, [], [1, 2], [1]]);
+    const form = define(['<p>Intro</p>', ['text', 'Name', 'req'], ['email', 'Email', 'req'], '<p>Fine</p>'],
+      ['Intro', ['Name type', 'Name', 'Name rule'], ['Email type', 'Email', 'Email rule'], 'Disclaimer'],
+      ['intro', 'disclaimer'], 'form');
+    const [intro, name, email, fine] = ['<p>Hi</p>', ['text', 'N', 'y'], ['email', 'E', 'n'], '<p>F</p>'];
+    expect(rowMap([name, email], form)).to.deep.equal([{ 1: 0, 2: 1 }, [0, 3], [], []]);
+    expect(rowMap([intro, name, email], form)).to.deep.equal([{ 0: 0, 1: 1, 2: 2 }, [3], [], []]);
+    expect(rowMap([name, email, fine], form)).to.deep.equal([{ 1: 0, 2: 1, 3: 2 }, [0], [], []]);
+  });
+
+  it('resolves fields to their mapped page rows and marks unmatched rows read-only', () => {
+    const fields = resolveBlockFields(page(['<h1>Big</h1>', ['align', 'center'], ['scale', '2']]), hero());
+    expect(fields.map(({ label, value, pageRowIndex, rowIndex }) => [label, value, pageRowIndex, rowIndex]))
+      .to.deep.equal([['Headline', 'Big', 0, 0], ['Scale', '2', 2, 1], ['Align', 'center', 1, 3]]);
+    expect(fields[1].target).to.include({ rowIndex: 2, cellIndex: 1 });
+    const [, missing] = resolveBlockFields(page(['<h1>H</h1>', ['scale', '2']]), hero()).filter((f) => f.label !== 'Scale');
+    expect(missing).to.include({ label: 'Align', readOnly: true, target: null, rowStatus: 'invalid' });
+    expect(missing.error).to.not.equal('');
+  });
+
+  it('stays inactive for multi items, IGNORE-only optional labels and non-optional templates', () => {
+    const match = { template: page(HERO), item: { fields: metadata(`<tr><td>Fields</td></tr>${trs(HERO_FIELDS)}`) } };
+    const legacy = buildBlockFieldDefinitions(match);
+    const short = page(['<h1>H</h1>', ['align', 'left']]);
+    [() => false, (label) => !label || label === 'IGNORE'].forEach((isOptional) => {
+      const definitions = buildBlockFieldDefinitions(match, { isOptional });
+      expect(definitions).to.deep.equal(legacy);
+      expect(mapBlockRows(short, definitions)).to.equal(null);
+      expect(resolveBlockFields(short, definitions)).to.deep.equal(resolveBlockFields(short, legacy));
+    });
+    const cards = { template: page(['<p>1</p>', '<p>2</p>'], 'cards'), item: { fields: metadata('<tr><td>Fields</td></tr><tr><td>Title</td></tr>') } };
+    expect(mapBlockRows(page(['<p>1</p>'], 'cards'), buildBlockFieldDefinitions(cards, { multi: true, isOptional: () => true })))
+      .to.equal(null);
+  });
+
+  it('plans Remove and Add only when every other binding stays the same', () => {
+    const optionalBody = define(['<p>S</p>', '<p>B</p>', '<p>F</p>'], ['Subtitle', 'Body', 'Footer'], ['subtitle', 'body']);
+    const ambiguous = page(['<p>s</p>', '<p>b</p>', '<p>f</p>']);
+    [0, 1, 2].forEach((index) => expect(planRowRemoval(ambiguous, optionalBody, index), `${index}`).to.equal(null));
+    expect(planRowRemoval(page(['<h1>H</h1>', ['align', 'c'], ['scale', '2']]), hero(), 1)).to.equal(2);
+    expect(planRowRemoval(page(['<h1>H</h1>', [lossy, 'x'], ['align', 'c']]), hero(), 1)).to.equal(null);
+    expect(planRowInsertion(page(['<h1>H</h1>', ['align', 'c']]), hero(), 2))
+      .to.deep.equal({ templateIndex: 2, index: 1, append: false });
+
+    const labelled = define([['Custom', 'Example'], ['theme', 'dark']], [['Label', 'Copy'], ['IGNORE', 'Theme']], ['label']);
+    const themed = page([['theme', 'existing']]);
+    const withDefault = (value) => ({ defaultFor: (label) => (label === 'Label' ? value : undefined) });
+    expect(planRowInsertion(themed, labelled, 0, withDefault('Size'))).to.deep.equal({ templateIndex: 0, index: 0, append: false });
+    expect(planRowInsertion(themed, labelled, 0, withDefault('Theme ')), 'default would steal a key').to.equal(null);
+  });
+
+  it('adds normalized two-cell row keys to the structure only on request', () => {
+    const base = page(['<h1>H</h1>', ['scale', '1']]);
+    const keyed = (rows) => blockFieldStructure(page(rows), { includeRowKeys: true });
+    expect(blockFieldStructure(page(['<h1>H</h1>', ['size', '1']]))).to.equal(blockFieldStructure(base));
+    expect(keyed(['<h1>Other</h1>', ['  SCALE ', '2']])).to.equal(keyed(['<h1>H</h1>', ['scale', '1']]));
+    expect(keyed(['<h1>H</h1>', ['size', '1']])).to.not.equal(keyed(['<h1>H</h1>', ['scale', '1']]));
   });
 });

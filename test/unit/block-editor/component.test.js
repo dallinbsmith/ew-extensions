@@ -979,6 +979,42 @@ describe('block editor sidebar workflow', () => {
       await element._reloadLibrary();
     };
 
+    it('offers Add for a missing optional field and sends its plan against the selected block', async () => {
+      response = () => Response.json([{
+        ...model[0],
+        fields: [
+          { component: 'text', name: 'title', label: 'Title', ew: { selector: 'h1' } },
+          {
+            component: 'text', name: 'eyebrow', label: 'Eyebrow', ew: { selector: 'h2', optional: true, template: '<h2>E</h2>', default: 'New' },
+          },
+          { component: 'text', name: 'kicker', label: 'Kicker', ew: { selector: 'h3', optional: true } },
+        ],
+      }]);
+      await selectHero();
+      const [title, eyebrow, kicker] = element._fields;
+      expect(title.optional).to.equal(undefined);
+      const add = renderDom(element._renderField(eyebrow)).querySelector('button[data-row-action="add"]');
+      expect([add.textContent.trim(), add.getAttribute('?disabled')]).to.deep.equal(['Add Eyebrow', 'false']);
+      const blocked = renderDom(element._renderField(kicker));
+      const button = blocked.querySelector('button');
+      expect(button.getAttribute('?disabled')).to.equal('true');
+      expect(blocked.getElementById(button.getAttribute('aria-describedby')).textContent).to.equal('Add needs an ew.template in the model.');
+      let sent;
+      const apply = element._apply;
+      element._apply = async (request, changes) => { sent = { request, changes }; return {}; };
+      await element._onModelOptional(eyebrow, 'add');
+      element._apply = apply;
+      const { target } = sent.request;
+      expect(sent.changes).to.deep.equal([
+        {
+          type: 'insertCellContent', target, rowIndex: 1, cellIndex: 0, childIndex: 1, html: '<h2>E</h2>',
+        },
+        {
+          type: 'setText', target: { ...target, rowIndex: 1, cellIndex: 0, fieldIndex: 1 }, value: 'New',
+        },
+      ]);
+    });
+
     it('renders model choices inline or from the options sheet and disables a missing list', async () => {
       index = { data: [], options: { data: [{ blocks: 'hero', key: 'Tones', values: 'Warm=warm|Cool=cool' }] } };
       library.resetBlockOptionsCache();
@@ -1991,6 +2027,180 @@ describe('block editor sidebar workflow', () => {
       expect(view().querySelector('[aria-label="Block variant"]').getAttribute('.value')).to.equal('glow, top');
       await element._onVariantChange({ currentTarget: { focus() {} }, detail: { value: '' } });
       expect(writes()).to.deep.equal(['']);
+    });
+  });
+
+  describe('optional rows', () => {
+    const cellsOf = (entry) => (Array.isArray(entry) ? entry : [entry]);
+    const rowsOf = (rows, row, cell) => rows.map((entry) => `<${row}>${cellsOf(entry).map((value) => `<${cell}>${value}</${cell}>`).join('')}</${row}>`).join('');
+    const example = (rows, labels) => `<div class="hero">${rowsOf(rows, 'div', 'div')}</div>
+      <div class="library-metadata"><div><div>fields</div><div><table><tr><td>Fields</td></tr>${rowsOf(labels, 'tr', 'td')}</table></div></div></div>`;
+    const HERO = example(['<h1>Headline</h1>', ['scale', '<p>1</p>'], ['theme color', '<p>dark</p>'], ['align', '<p>left</p>'],
+      ['badge', '<p>A <b>rich</b> value</p>']], ['Headline', ['IGNORE', 'Scale'], ['', 'Theme'], ['IGNORE', 'Align'], ['IGNORE', 'Badge']]);
+    const tableHtml = (rows) => `<table><tr><td>hero</td></tr>${rowsOf(rows, 'tr', 'td')}</table>`;
+    const base = ['<h1>Big</h1>', ['align', '<p>center</p>']];
+    const scaled = ['<h1>Big</h1>', ['scale', '<p>2</p>'], ['align', '<p>center</p>']];
+    let describeBlock;
+    let originalFetch;
+    let templates;
+    let revision;
+    let nextRows;
+    let gate;
+
+    const show = (rows, documentId = 'doc', index = 0) => {
+      const selected = describeBlock({ html: tableHtml(rows), index });
+      revision += 1;
+      sdk.callback({
+        ...snapshot(revision), documentId, blocks: [selected], selectedBlock: selected.target, liveBlockSignature: tableHtml(rows),
+      });
+    };
+    const load = async (rows) => {
+      library.resetBlockLibraryCache();
+      show(rows);
+      await element._reloadLibrary();
+    };
+    const requests = () => calls.filter(([action]) => action === 'applyChanges').map(([, request]) => request.changes);
+    const act = (index, action, context = element._rowContext()) => element._onRowAction(index, action, context);
+    const view = () => renderDom(element._renderFields());
+    const mount = () => element.shadowRoot.replaceChildren(...document.importNode(renderDom(element.render()).body, true).childNodes);
+
+    beforeEach(async () => {
+      ({ describeBlock } = await import('../../../tools/block-editor/document.js'));
+      revision = 1;
+      nextRows = null;
+      gate = null;
+      templates = HERO;
+      originalFetch = window.fetch;
+      window.fetch = async (url) => (url.endsWith('.json') ? Response.json({
+        data: [{ name: 'hero', path: `${window.location.origin}/fixture/hero.html` }],
+        fields: { data: ['Scale', 'Theme', 'Badge', 'Size'].map((field) => ({
+          block: 'hero', field, optional: 'yes', default: { Scale: '0', Badge: 'Ignored' }[field],
+        })) },
+      }) : new Response(`<main><div>${templates}</div></main>`));
+      const actions = {
+        ...sdk.actions,
+        describeBlock: async (args) => {
+          gate?.started.resolve();
+          await gate?.promise;
+          return describeBlock(args);
+        },
+        applyChanges: async (request) => {
+          calls.push(['applyChanges', request]);
+          if (nextRows) show(nextRows);
+          const { documentId, revision: current, liveBlockSignature } = element._session.snapshot;
+          return { documentId, revision: current, liveBlockSignature };
+        },
+      };
+      library.configureLibrary(actions);
+      element._hashState = { org: 'org', site: 'site' };
+      element._actions = actions;
+    });
+    afterEach(() => {
+      window.fetch = originalFetch;
+      library.configureLibrary(sdk.actions);
+      library.resetBlockLibraryCache();
+    });
+
+    it('adds an absent row with its writable default and removes a present one at its page index', async () => {
+      await load(base);
+      const { target } = element._itemTable;
+      const html = (index) => element._fieldTemplate.item.dom.rows[index + 1].outerHTML;
+      await act(1, 'add');
+      await act(4, 'add');
+      await act(3, 'remove');
+      await load(scaled);
+      await act(1, 'remove');
+      expect(requests()).to.deep.equal([
+        [
+          { type: 'appendBlockRow', target, html: html(1) },
+          { type: 'moveBlockRow', target, from: 2, to: 1 },
+          { type: 'setText', target: { ...target, rowIndex: 1, cellIndex: 1, fieldIndex: 0 }, value: '0' },
+        ],
+        [{ type: 'appendBlockRow', target, html: html(4) }],
+        [{ type: 'deleteBlockRow', target, rowIndex: 1 }],
+      ]);
+    });
+
+    it('writes nothing while busy, twice for one click, or for a stale selection', async () => {
+      await load(base);
+      const context = element._rowContext();
+      element._documentBusy = true;
+      await act(1, 'add', context);
+      element._documentBusy = false;
+      await Promise.all([act(1, 'add'), act(1, 'add')]);
+      show(base, 'doc-2');
+      await act(1, 'add', context);
+      expect(requests()).to.have.length(1);
+    });
+
+    it('renders named row controls, the final-row reason and a note for unmatched rows', async () => {
+      await load([...base, ['notes', 'Before <a href="https://x.test">Link</a> &amp; <ul><li>A</li><li>B</li></ul>'], ['ALIGN', 'Dup']]);
+      let doc = view();
+      expect([...doc.querySelectorAll('button[data-row-action]')].map((button) => [
+        button.textContent.trim(), button.dataset.templateRow, button.dataset.rowAction,
+      ])).to.deep.equal([['Add Scale', '1', 'add'], ['Add Theme', '2', 'add'], ['Add Badge', '4', 'add']]);
+      expect([...doc.querySelectorAll('.ew-block-field')].map((node) => [node.dataset.field, node.dataset.templateRow]))
+        .to.deep.equal([['Headline', '0'], ['Align', '3']]);
+      const extras = doc.querySelector('.ew-block-extra-rows');
+      expect([extras.querySelector('p').textContent.replace(/\s+/g, ' ').trim(),
+        ...[...extras.querySelectorAll('li')].map((item) => item.textContent.trim()),
+        extras.querySelector('input, textarea, button')]).to.deep.equal([
+        'These 2 rows do not match the template. Edit them in the document.',
+        'notes, row 3: no matching template row', 'ALIGN, row 4: duplicate key', null,
+      ]);
+      await load([['scale', '<p>2</p>']]);
+      doc = view();
+      const remove = doc.querySelector('button[data-row-action="remove"]');
+      expect(remove.getAttribute('?disabled')).to.equal('true');
+      expect(doc.getElementById(remove.getAttribute('aria-describedby')).textContent).to.equal('At least one content row must remain.');
+      await act(1, 'remove');
+      expect(requests()).to.deep.equal([]);
+    });
+
+    it('reselects the template when only a row key changes, also during the first load', async () => {
+      const promo = (key) => example(['<h2>T</h2>', [key, '<p>1</p>'], ['align', '<p>left</p>']],
+        ['Title', ['IGNORE', key === 'scale' ? 'Scale' : 'Size'], ['IGNORE', 'Align']]);
+      templates = promo('scale') + promo('size');
+      const keyed = (key) => ['<h2>X</h2>', [key, '<p>2</p>'], ['align', '<p>c</p>']];
+      const labels = () => element._fields.map(({ label }) => label);
+      gate = { ...Promise.withResolvers(), started: Promise.withResolvers() };
+      show(keyed('size'));
+      const loading = element._reloadLibrary();
+      await gate.started.promise;
+      show(keyed('scale'));
+      gate.resolve();
+      await loading;
+      expect(labels()).to.include('Scale');
+      show(keyed('size'));
+      await element._libraryLoading;
+      expect(labels()).to.include('Size');
+    });
+
+    it('focuses the added row field once the reload has rendered it', async () => {
+      Object.defineProperty(element, 'updateComplete', {
+        configurable: true, get: () => Promise.resolve().then(() => mount()),
+      });
+      await load(base);
+      mount();
+      nextRows = scaled;
+      await act(1, 'add');
+      expect(element.shadowRoot.activeElement?.closest('.ew-block-field')?.dataset.field).to.equal('Scale');
+    });
+
+    it('leaves focus alone when another block is selected while the row is added', async () => {
+      Object.defineProperty(element, 'updateComplete', {
+        configurable: true, get: () => Promise.resolve().then(() => mount()),
+      });
+      await load(base);
+      mount();
+      const apply = element._actions.applyChanges;
+      element._actions.applyChanges = async (request) => {
+        const reply = await apply(request);
+        show(scaled, 'doc', 1);
+        return { ...reply, revision: element._session.snapshot.revision };
+      };
+      await act(1, 'add');
+      expect(element.shadowRoot.activeElement?.outerHTML ?? null).to.equal(null);
     });
   });
 });

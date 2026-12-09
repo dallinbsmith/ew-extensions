@@ -180,3 +180,28 @@ describe('block editor variant groups', () => {
     ]);
   });
 });
+
+describe('block editor field settings: optional', () => {
+  const optional = (rows, variant = '') => resolveFieldSchema(rows, 'Hero', variant).get('scale');
+
+  it('reads recognized flags case-insensitively and omits the setting for anything else', () => {
+    const flags = [[' Yes ', true], ['Y', true], ['1', true], [' x ', true], [true, true], [1, true],
+      ['FALSE', false], ['no', false], [' n ', false], [0, false], [false, false]];
+    flags.forEach(([value, expected]) => expect(optional([{ ' OPTIONAL ': value, block: 'hero', field: 'Scale' }])
+      .optional, `${value}`).to.equal(expected));
+    ['', 'maybe', '2', null, ['yes']].forEach((value) => expect(optional([
+      { block: 'hero', field: 'Scale', help: 'Size', optional: value },
+    ]), `${value}`).to.deep.equal(settings({ label: 'Scale', help: 'Size' })));
+  });
+
+  it('inherits through unrecognized values, lets false clear true and keeps rule precedence', () => {
+    const rows = (...values) => values.map(([block, optionalValue, variant]) => ({
+      block, variant, field: 'Scale', optional: optionalValue,
+    }));
+    expect(optional(rows(['all', 'yes'], ['hero', ''], ['hero', 'perhaps'])).optional).to.equal(true);
+    expect(optional(rows(['all', 'yes'], ['hero', 'no'])).optional).to.equal(false);
+    expect(optional(rows(['hero', 'no'], ['hero', 'x', 'dark']), 'dark').optional).to.equal(true);
+    expect(optional(rows(['hero', 'no'], ['all', 'yes'])).optional).to.equal(false);
+    expect(optional(rows(['hero', 'no'], ['all', 'yes', 'dark']), 'dark').optional).to.equal(true);
+  });
+});

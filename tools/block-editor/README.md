@@ -108,6 +108,24 @@ the unsupported setting, rather than ignoring it.
 UE's `value` is deliberately not supported: Universal Editor writes it to the
 content when the field loads, and these defaults must stay display-only.
 
+`ew.optional` lets authors add and remove a field's content. `true` makes the
+matched element optional: **Remove** deletes the cell's top-level element that
+contains it (for a link inside a paragraph, the whole paragraph). `"row"` makes
+the field's whole content row optional; it is not allowed in multi-item blocks,
+and the block's last row cannot be removed. When the selector matches nothing,
+the field shows "Not on this page." and an **Add** button instead of an error.
+Add needs `ew.template`: the HTML to insert, exactly one element (for `"row"`, a
+`div` row of `div` cells). It cannot contain scripts, styles, embeds, forms or
+event handlers. Unlike the library form, a model never falls back to a library
+example for new content; without `ew.template`, Add is disabled and says why.
+New content goes after the nearest earlier field that is on the page, or before
+the next one. In element mode it needs one of them; a new row with neither is
+appended. A nonempty `ew.default` is written into a new text field. Add and
+Remove are checked first: they are disabled with the reason if the template
+would not match the field's selector exactly once, or if the change would alter
+which content any other field edits. `ew.template` without `ew.optional` is an
+invalid field.
+
 Multi-item blocks still use the existing block library `editor` configuration
 (`block=<block-name>`, `property=multi`), not a new model setting. For these blocks,
 the same model fields are repeated for every content row. Selectors run within
@@ -173,12 +191,17 @@ example, a group on one library page can contain a block that has its own page
 elsewhere. The extension uses the first template whose fields metadata fits the
 selected block. If no template fits, it uses the first template that has fields
 metadata. If no template has fields metadata, it uses the first match.
+For non-repeating fits involving optional rows, ties first prefer coverage of
+more page rows, then the complete optional-aware template with more slots.
+Other ties keep library source order.
 
 The extension rechecks the match when the selected block's structure changes,
 even if its name, variant, and position stay the same. For repeating blocks,
 the first item's structure determines the match. Ordinary content edits preserve
-the match unless empty image spacers change field matching. Hidden `IGNORE`
-fields still participate in template compatibility checks.
+the match unless empty image spacers change field matching. With optional
+settings on a non-repeating selection, normalized two-cell key changes also
+recheck the candidates. Hidden `IGNORE` fields still participate in template
+compatibility checks.
 
 ### Using AI
 
@@ -288,14 +311,15 @@ settings to one field, identified by its label in the block's **Fields** metadat
 Keep the blocks sheet first in the index; `fields` is an additional sheet, like
 `options`.
 
-| block | variant | field | type | help | placeholder | default | options |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| all | | Title | | Keep titles under 60 characters. | | | |
-| hero | | Title | | | Enter a headline | | |
-| hero | dark | Call to action | textarea | Shown on the dark background. | | Learn more | |
-| hero, cards | dark, large | Title | | Use a short title on large dark blocks. | | | |
-| cards | | Tag | | Shown on the card corner. | Choose a size | m | Size |
-| hero | | Badge size | select | | | | Size |
+| block | variant | field | type | help | placeholder | default | options | optional |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| all | | Title | | Keep titles under 60 characters. | | | | |
+| hero | | Title | | | Enter a headline | | | |
+| hero | dark | Call to action | textarea | Shown on the dark background. | | Learn more | | |
+| hero, cards | dark, large | Title | | Use a short title on large dark blocks. | | | | |
+| cards | | Tag | | Shown on the card corner. | Choose a size | m | Size | |
+| hero | | Badge size | select | | | | Size | |
+| hero | | Scale | | Adjust the scale. | | 1.2 | | yes |
 
 - `block` is a comma-separated list of block names, or `all` for every block.
   Names are matched like block names elsewhere: case, spaces, hyphens and
@@ -318,8 +342,13 @@ Keep the blocks sheet first in the index; `fields` is an additional sheet, like
 - `help` is shown under the field and announced as the control's description.
 - `placeholder` is shown in an empty text box, or in a dropdown with no selection
   instead of "Please Select". Radio buttons have no placeholder.
-- `default` is shown under the field as `Default: …` for reference. It is not
-  written into the document.
+- `default` is shown under the field as `Default: …` for reference. When an
+  optional row is added, a nonempty default is inserted into its writable text
+  fields as plain text. Existing rows are never rewritten by defaults.
+- `optional` makes the field's whole row optional in non-repeating blocks.
+  Trimmed, case-insensitive `true`, `yes`, `y`, `1`, and `x` enable it; `false`,
+  `no`, `n`, and `0` disable it. Blank or invalid values inherit earlier settings.
+  An explicit false overrides an inherited true using the same precedence below.
 
 Column names are case-insensitive. Sheet values are always shown as plain text.
 
@@ -343,6 +372,51 @@ For a list field, the help and default notes appear once below the list, and the
 placeholder and description apply to each item's text box, dropdown or radio
 group. For an image, the
 notes appear below **Replace image**; `placeholder` and `type` do not apply.
+
+**Optional rows.** Keep the complete example in the library, including every
+optional row, and mirror all its cells and fields in the Fields metadata.
+For example, the library row `scale | 1.2` has metadata `IGNORE | Scale`;
+the Scale settings row above lets authors use **Add Scale** and **Remove Scale**.
+Any nonblank, non-`IGNORE` field label marked optional makes its row optional.
+The first labelled field supplies the row's control name. Repeating (`multi`)
+blocks and templates without optional rows keep their existing behavior.
+
+New optional rows use two cells: a fixed key and its value. A fixed key requires
+exactly one nonempty text field in the example's first cell and blank or `IGNORE`
+metadata for that field. Keys match ignoring case and collapsed whitespace, not
+punctuation. If that first field is editable, the row is positional instead.
+Single-cell `key: value` lines are not parsed as keys, and neither is a first
+cell the sidebar cannot read whole, such as words around a link.
+
+Legacy positional rows, such as a Form intro and disclaimer, stay in template
+order between matched keys and uniquely shaped required rows. Ambiguous
+intervals stay read-only while independently identified rows stay editable.
+A sole same-shaped replacement cannot be distinguished from the original
+positional row; use fixed keys when stable identity is needed.
+
+**Add** places the example row before its nearest identified successor in
+template order, otherwise after its nearest predecessor, otherwise at the end.
+Crossed anchors append a fixed-key row; the new row, with its defaults, must
+preserve existing bindings and extra rows, or the sidebar says “Add this row in
+the document.” Defaults are applied only to writable labelled text (only the value
+cell for fixed-key rows). Empty or unset defaults preserve the example; `0` and
+`false` are real text. Uniformly formatted writable text accepts defaults;
+inherently read-only rich text, images and lists keep the example content.
+
+**Remove** deletes the identified page row, even if reordered. The final content
+row cannot be removed: its disabled button has a visible explanation. Required
+rows have no Remove control. Rows that match no template row, or repeat a key,
+are listed by label in a note under the fields; edit them in the document.
+For a duplicate page key, the first occurrence is identified and later ones
+are read-only extras; Remove is offered only when the row becomes absent or a
+later duplicate with the same key takes over, without changing other row bindings
+or extras. Otherwise the sidebar says “Remove this row in the document.”
+Duplicate template keys disable only those rows, not unrelated unique keys.
+After a successful Add, focus moves to an editable control in the new row,
+its Remove button, or the selected-block button; after Remove it moves to Add
+or the selected-block button. Focus moves only if it fell to the page during the
+save and the same block is still selected; a control you focused in the meantime
+keeps focus.
 
 **Known limitation.** For dropdowns, the description (help, default and any
 off-list warning) is set on the outer picker element only. The picker does not

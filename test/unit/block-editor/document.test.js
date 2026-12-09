@@ -146,6 +146,99 @@ describe('block editor live HTML replacement adapter', () => {
     expect(fields[8].error).to.include('same content property');
   });
 
+  describe('model optional fields', () => {
+    const page = (rows) => `<main><div><div class="hero">${rows}</div></div></main>`;
+    const intro = '<div><div><h1>Title</h1><p>Body</p></div></div>';
+    const plan = '<div><div>Plan</div><div><p>Pro</p></div></div>';
+    const fields = (...extra) => ({
+      id: 'hero',
+      ew: { version: 1 },
+      fields: [
+        { component: 'text', name: 'title', label: 'Title', ew: { selector: 'h1' } },
+        ...extra,
+        { component: 'text', name: 'body', label: 'Body', ew: { selector: ':scope > div:first-child > div > p' } },
+      ],
+    });
+    const eyebrow = (ew) => ({
+      component: 'text', name: 'eyebrow', label: 'Eyebrow', ew: { selector: 'h2', optional: true, ...ew },
+    });
+    const run = (changes) => actions.applyChanges({
+      documentId: latest().documentId,
+      revision: latest().revision,
+      liveBlockSignature: latest().liveBlockSignature,
+      changes: changes.map(({
+        rowIndex, cellIndex, fieldIndex, ...change
+      }) => (change.type === 'setText'
+        ? { ...change, target: { ...latest().selectedBlock, rowIndex, cellIndex, fieldIndex } }
+        : { ...change, target: latest().selectedBlock, rowIndex, cellIndex })),
+    });
+    const hero = () => new DOMParser().parseFromString(live, 'text/html').querySelector('.hero').innerHTML;
+
+    it('adds a missing element after the previous matched field with its default, then removes it', async () => {
+      live = page(intro);
+      select();
+      const [, missing] = resolveModelFields(latest(), fields(eyebrow({ template: '<h2>Eyebrow</h2>', default: 'New' })));
+      expect(missing).to.include({ missing: true, readOnly: true, label: 'Eyebrow' });
+      await run(missing.optional.changes);
+      expect(hero()).to.equal('<div><div><h1>Title</h1><h2>New</h2><p>Body</p></div></div>');
+      const [, present] = resolveModelFields(latest(), fields(eyebrow({ template: '<h2>Eyebrow</h2>' })));
+      expect(present).to.include({ readOnly: false, property: 'value' });
+      await run(present.optional.changes);
+      expect(hero()).to.equal(intro);
+    });
+
+    it('adds and removes whole rows, keeping the last row', async () => {
+      const row = {
+        component: 'text', name: 'plan', label: 'Plan', ew: { selector: ':scope > div:nth-child(2) > div:nth-child(2) > p', optional: 'row', template: plan },
+      };
+      live = page(intro);
+      select();
+      const [, missing] = resolveModelFields(latest(), fields(row));
+      await run(missing.optional.changes);
+      expect(hero()).to.equal(intro + plan);
+      const [, present] = resolveModelFields(latest(), fields(row));
+      await run(present.optional.changes);
+      expect(hero()).to.equal(intro);
+      const [, only] = resolveModelFields(latest(), {
+        id: 'hero', ew: { version: 1 }, fields: [fields().fields[0], { ...row, ew: { ...row.ew, selector: 'p' } }],
+      });
+      expect(only.optional.error).to.equal('The last row cannot be removed.');
+    });
+
+    it('refuses unsafe, mismatched or missing templates and settings without optional', () => {
+      live = page(intro);
+      select();
+      const errors = [
+        eyebrow({ template: '<h3>Wrong</h3>' }),
+        eyebrow({ template: '<h2 onclick="x()">Bad</h2>' }),
+        eyebrow({ template: '<h2>Bad<style>h1{}</style></h2>' }),
+        eyebrow({ template: '<h2>A</h2><h2>B</h2>' }),
+        eyebrow({}),
+      ].map((field) => resolveModelFields(latest(), fields(field))[1].optional.error);
+      expect(errors).to.deep.equal([
+        'The ew.template does not match this field\'s ew.selector.',
+        'Model ew.template cannot contain scripts, styles, embeds, forms or event handlers.',
+        'Model ew.template cannot contain scripts, styles, embeds, forms or event handlers.',
+        'Model ew.template must be exactly one element.',
+        'Add needs an ew.template in the model.',
+      ]);
+      const [, noOptional, badOptional] = resolveModelFields(latest(), fields(
+        { ...eyebrow({ template: '<h2>A</h2>' }), ew: { selector: 'h2', template: '<h2>A</h2>' } },
+        { ...eyebrow({}), name: 'kicker', ew: { selector: 'h3', optional: 'yes' } },
+      ));
+      expect([noOptional.error, badOptional.error]).to.deep.equal(['Model ew.template needs ew.optional.', 'Model ew.optional must be true or "row".']);
+    });
+
+    it('refuses an add that would change which content another field edits', () => {
+      live = page(intro);
+      select();
+      const [, kicker] = resolveModelFields(latest(), fields({
+        component: 'text', name: 'kicker', label: 'Kicker', ew: { selector: 'p.kicker', optional: true, template: '<p class="kicker">K</p>' },
+      }));
+      expect(kicker.optional.error).to.equal('Adding this would change which content other fields edit.');
+    });
+  });
+
   it('turns valid classes fields into variant groups and reports invalid ones once as fields', () => {
     select();
     const options = [{ name: 'Dark', value: 'dark' }, { name: 'Odd', value: 'a,b' }];
@@ -647,6 +740,66 @@ describe('block editor live HTML replacement adapter', () => {
     expect(latest().blocks[0].variant).to.equal('wide, dark');
     expect(latest().blocks[0].rows).to.have.length(2);
     expect(latest().blocks[0].rows[0].cells[0].fields[0].value).to.equal('Third');
+  });
+  describe('optional-row change batches', () => {
+    const heroRows = (...rows) => rows.map((cells) => `<div>${cells.map((cell) => `<div>${cell}</div>`).join('')}</div>`).join('');
+    const heroDiv = `<main><div><p>Keep</p><div class="hero">${heroRows(['<h1>Headline</h1>'], ['align', 'left'])}</div></div></main>`;
+    const heroTable = '<main><div><p>Keep</p><table><tr><td colspan="2">hero</td></tr><tr><td colspan="2"><h1>Headline</h1></td></tr><tr><td>align</td><td>left</td></tr></table></div></main>';
+    const batch = (changes, snapshot = latest()) => actions.applyChanges({
+      documentId: snapshot.documentId, revision: snapshot.revision, liveBlockSignature: snapshot.liveBlockSignature, changes,
+    });
+    const rowValues = () => latest().blocks[0].rows.map((row) => row.cells.map((cell) => cell.fields.map((field) => field.value).join('|')));
+    const insertScale = (value, html = '<p>1</p>') => [
+      { type: 'appendBlockRow', target: latest().selectedBlock, html: `<tr><td>scale</td><td>${html}</td></tr>` },
+      { type: 'moveBlockRow', target: latest().selectedBlock, from: 2, to: 1 },
+      { type: 'setText', target: { ...latest().selectedBlock, rowIndex: 1, cellIndex: 1, fieldIndex: 0 }, value },
+    ];
+    const writes = () => calls.filter(([action]) => action === 'sendHTML');
+
+    for (const [name, html, rows] of [['source div', heroDiv, '.hero > div:not(:has(td))'], ['raw table', heroTable, 'tr']]) {
+      it(`applies an append, move and setText batch as one escaped write: ${name}`, async () => {
+        live = html;
+        select();
+        await batch(insertScale('<b>1.2</b> & up\nnext'));
+        expect(writes()).to.have.length(1);
+        expect(writes()[0][1]).to.include('&lt;b&gt;1.2&lt;/b&gt; &amp; up<br>next');
+        expect(rowValues()).to.deep.equal([['Headline'], ['scale', '<b>1.2</b> & up\nnext'], ['align', 'left']]);
+        expect(live).to.include('Keep');
+        expect(new DOMParser().parseFromString(live, 'text/html').querySelectorAll(rows)).to.have.length(rows === 'tr' ? 4 : 3);
+      });
+    }
+
+    it('keeps multiline text in a bare cell readable and editable', async () => {
+      live = heroDiv;
+      select();
+      await batch(insertScale('first\nsecond', '1'));
+      expect(writes()[0][1]).to.include('<p>first<br>second</p>');
+      expect(rowValues()[1]).to.deep.equal(['scale', 'first\nsecond']);
+      await batch([{ type: 'setText', target: { ...latest().selectedBlock, rowIndex: 1, cellIndex: 1, fieldIndex: 0 }, value: 'Replacement' }]);
+      expect(rowValues()[1]).to.deep.equal(['scale', 'Replacement']);
+    });
+
+    it('writes nothing when any change in the batch is invalid', async () => {
+      live = heroDiv;
+      select();
+      const before = live;
+      const invalidMove = insertScale('2');
+      invalidMove[1] = { ...invalidMove[1], to: 99 };
+      await expectError(batch(invalidMove), 'INVALID_CHANGE');
+      await expectError(batch(insertScale('x', '<p>A <b>rich</b> value</p>')), 'READ_ONLY');
+      expect(writes()).to.have.length(0);
+      expect(live).to.equal(before);
+    });
+
+    it('deletes the actual page row index and keeps the final content row', async () => {
+      live = `<main><div><div class="hero">${heroRows(['<h1>Headline</h1>'], ['align', 'left'], ['scale', '2'])}</div></div></main>`;
+      select();
+      await apply({ type: 'deleteBlockRow', target: latest().selectedBlock, rowIndex: 2 });
+      await apply({ type: 'deleteBlockRow', target: latest().selectedBlock, rowIndex: 0 });
+      expect(rowValues()).to.deep.equal([['align', 'left']]);
+      await expectError(apply({ type: 'deleteBlockRow', target: latest().selectedBlock, rowIndex: 0 }), 'INVALID_CHANGE');
+      expect(rowValues()).to.deep.equal([['align', 'left']]);
+    });
   });
   it('can safely target an identical block by its live ordinal', async () => {
     const doc = new DOMParser().parseFromString(live, 'text/html');

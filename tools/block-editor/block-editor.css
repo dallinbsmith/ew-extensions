@@ -233,6 +233,43 @@
   overflow-wrap: anywhere;
 }
 
+.ew-block-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: var(--s2-spacing-100, 8px);
+}
+
+.ew-block-row + .ew-block-row,
+.ew-block-extra-rows {
+  margin-top: var(--s2-spacing-200, 16px);
+}
+
+.ew-block-row-action {
+  align-self: flex-start;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ew-block-row-action:focus-visible {
+  outline: 2px solid var(--s2-focus-ring-color, currentColor);
+  outline-offset: 2px;
+}
+
+.ew-block-row-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ew-block-extra-rows ul {
+  margin: var(--s2-spacing-75, 4px) 0 0;
+  padding-inline-start: var(--s2-spacing-300, 24px);
+  color: var(--s2-gray-800);
+  font-family: var(--s2-font-family);
+  overflow-wrap: anywhere;
+}
+
 .ew-block-list-item {
   flex: 1;
   min-width: 0;

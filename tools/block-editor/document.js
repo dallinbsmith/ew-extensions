@@ -35,6 +35,9 @@ function contentFields(cell) {
   ));
 }
 
+const dropsText = (cell) => !!cell.children.length && [cell, ...cell.querySelectorAll(':scope > blockquote')]
+  .some((node) => [...node.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && child.textContent.trim()));
+
 function textContainer(element) {
   const child = element.firstElementChild;
   let container = element.matches('li') && element.children.length === 1 && child.matches('p')
@@ -100,9 +103,10 @@ export function describeBlock({ html, index = 0 }) {
     cells: [...row.cells].map((cell, cellIndex) => ({
       colspan: cell.colSpan,
       rowspan: cell.rowSpan,
-      fields: contentFields(cell).map((element, fieldIndex) => (
-        describeField(element, { ...target, rowIndex, cellIndex, fieldIndex })
-      )),
+      fields: contentFields(cell).map((element, fieldIndex) => ({
+        ...describeField(element, { ...target, rowIndex, cellIndex, fieldIndex }),
+        ...(dropsText(cell) ? { partial: true } : {}),
+      })),
     })),
   }));
   rows.forEach((row) => {
@@ -143,7 +147,7 @@ function fieldElement(table, target) {
 export const MODEL_FIELD_KEYS = new Set([
   'component', 'name', 'label', 'valueType', 'description', 'placeholder', 'options', 'ew',
 ]);
-export const MODEL_FIELD_EW_KEYS = new Set(['selector', 'default', 'options']);
+export const MODEL_FIELD_EW_KEYS = new Set(['selector', 'default', 'options', 'optional', 'template']);
 const MODEL_COMPONENTS = new Set(['text', 'textarea', 'reference', 'select', 'radio-group']);
 // UE `classes` fields write block variant tokens to the block header instead of content.
 const isClassesField = (definition) => /^classes(?:_|$)/.test(definition?.name ?? '');
@@ -228,6 +232,117 @@ function modelFieldOptions(definition) {
   return { values, optionDisplay };
 }
 
+const modelSelector = (located) => located.replace(/\[(src|alt|href)\]$/, '');
+const countMatches = (scope, located) => {
+  try { return scope.querySelectorAll(modelSelector(located)).length; } catch { return -1; }
+};
+// Row, cell and top-level cell child holding `node`, within a div-shaped block root.
+function locate(root, node) {
+  const rowIndex = [...root.children].findIndex((entry) => entry.contains(node));
+  const row = root.children[rowIndex];
+  const cellIndex = row ? [...row.children].findIndex((entry) => entry.contains(node)) : -1;
+  const cell = row?.children[cellIndex];
+  const childIndex = cell && cell !== node ? [...cell.children].findIndex((entry) => entry.contains(node)) : -1;
+  return {
+    row, rowIndex, cell, cellIndex, child: cell?.children[childIndex], childIndex,
+  };
+}
+const UNSAFE_TEMPLATE = 'script, style, iframe, object, embed, link, meta, base, form';
+function templateNode(html, row) {
+  const { body } = parse(`<body>${html}`);
+  const [node, ...rest] = body.children;
+  const loose = [...body.childNodes].some((entry) => entry.nodeType === Node.TEXT_NODE && entry.textContent.trim());
+  if (!node || rest.length || loose) {
+    return { error: 'Model ew.template must be exactly one element.' };
+  }
+  if (node.matches(UNSAFE_TEMPLATE) || node.querySelector(UNSAFE_TEMPLATE)
+    || [node, ...node.querySelectorAll('*')].some((entry) => [...entry.attributes].some(({ name }) => /^on/i.test(name)))) {
+    return { error: 'Model ew.template cannot contain scripts, styles, embeds, forms or event handlers.' };
+  }
+  if (row && (!node.matches('div') || !node.children.length || [...node.children].some((cell) => !cell.matches('div')))) {
+    return { error: 'A row ew.template must be a div of cell divs.' };
+  }
+  return { node };
+}
+
+/**
+ * Add/remove plans for an `ew.optional` field, simulated on a copy so a template that misses its
+ * selector, or a change that moves another field's match, is refused before anything is written.
+ */
+function planOptional(root, { definitions, index, itemIndex, present }) {
+  const definition = definitions[index];
+  const row = definition.ew.optional === 'row';
+  const scopeOf = (base) => (itemIndex === undefined ? base : base.children[itemIndex]);
+  const located = definitions.map((entry) => entry?.ew?.selector);
+  const counts = (scope) => located.map((entry) => (typeof entry === 'string' ? countMatches(scope, entry) : 0));
+  const before = counts(scopeOf(root));
+  const copy = root.cloneNode(true);
+  const scope = scopeOf(copy);
+  const changes = [];
+  if (present) {
+    const place = locate(copy, scope.querySelector(modelSelector(located[index])));
+    if (row) {
+      if (copy.children.length <= 1) return { error: 'The last row cannot be removed.' };
+      place.row.remove();
+      changes.push({ type: 'deleteBlockRow', rowIndex: place.rowIndex });
+    } else {
+      if (!place.child) return { error: 'Only an element inside a cell can be removed.' };
+      place.child.remove();
+      changes.push({
+        type: 'removeCellContent', rowIndex: place.rowIndex, cellIndex: place.cellIndex, childIndex: place.childIndex,
+      });
+    }
+  } else {
+    const { template } = definition.ew;
+    if (typeof template !== 'string' || !template.trim()) return { error: 'Add needs an ew.template in the model.' };
+    const parsed = templateNode(template, row);
+    if (parsed.error) return parsed;
+    const nearest = (list) => list.find((other) => before[other] === 1);
+    const indices = definitions.map((_, other) => other);
+    const previous = nearest(indices.slice(0, index).reverse());
+    const next = previous === undefined ? nearest(indices.slice(index + 1)) : undefined;
+    const anchor = previous ?? next;
+    const place = anchor === undefined ? null : locate(copy, scope.querySelector(modelSelector(located[anchor])));
+    if (row) {
+      if (!place) scope.append(parsed.node);
+      else place.row[previous === undefined ? 'before' : 'after'](parsed.node);
+      const rowIndex = [...copy.children].indexOf(parsed.node);
+      const cells = [...parsed.node.children].map((cell) => `<td>${cell.innerHTML}</td>`).join('');
+      changes.push({ type: 'appendBlockRow', html: `<tr>${cells}</tr>` });
+      if (rowIndex !== copy.children.length - 1) {
+        changes.push({ type: 'moveBlockRow', from: copy.children.length - 1, to: rowIndex });
+      }
+    } else {
+      if (!place?.child) return { error: 'Add needs another field in the same block, inside a cell, to place the template next to.' };
+      place.child[previous === undefined ? 'before' : 'after'](parsed.node);
+      changes.push({
+        type: 'insertCellContent',
+        rowIndex: place.rowIndex,
+        cellIndex: place.cellIndex,
+        childIndex: [...place.cell.children].indexOf(parsed.node),
+        html: parsed.node.outerHTML,
+      });
+    }
+  }
+  const after = counts(scope);
+  if (!present && after[index] !== 1) return { error: 'The ew.template does not match this field\'s ew.selector.' };
+  if (after.some((count, other) => other !== index && count !== before[other])) {
+    return { error: `${present ? 'Removing' : 'Adding'} this would change which content other fields edit.` };
+  }
+  const value = definition.ew.default;
+  if (!present && value !== undefined && !/\[(src|alt|href)\]$/.test(located[index])) {
+    const added = scope.querySelector(modelSelector(located[index]));
+    const place = locate(copy, added);
+    const fieldIndex = place.cell ? contentFields(place.cell).indexOf(added) : -1;
+    if (fieldIndex >= 0) {
+      changes.push({
+        type: 'setText', rowIndex: place.rowIndex, cellIndex: place.cellIndex, fieldIndex, value: `${value}`,
+      });
+    }
+  }
+  return { changes };
+}
+
 function unsupportedModelSettings(definition) {
   const unsupported = Object.keys(definition).filter((key) => !MODEL_FIELD_KEYS.has(key));
   const { ew } = definition;
@@ -297,6 +412,12 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     if (unsupported.length) return invalid(`Unsupported model settings: ${unsupported.join(', ')}.`);
     const settings = modelFieldSchema(definition);
     if (settings.error) return invalid(settings.error);
+    const { optional } = definition.ew ?? {};
+    if (optional !== undefined && optional !== true && optional !== 'row') {
+      return invalid('Model ew.optional must be true or "row".');
+    }
+    if (optional === 'row' && multi) return invalid('ew.optional "row" is not supported in repeating blocks.');
+    if (definition.ew?.template !== undefined && !optional) return invalid('Model ew.template needs ew.optional.');
     const choices = modelFieldOptions(definition);
     if (choices.error) return invalid(choices.error);
     const located = definition.ew?.selector;
@@ -306,6 +427,14 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     let matches;
     try { matches = [...scope.querySelectorAll(selector)]; } catch {
       return invalid(`Invalid selector: ${located}`);
+    }
+    const plan = (present) => planOptional(root, {
+      definitions: model.fields, index, itemIndex: multi ? itemIndex : undefined, present,
+    });
+    if (!matches.length && optional) {
+      return {
+        ...invalid(''), label: definition.label, name: definition.name, modelField: true, missing: true, optional: plan(false),
+      };
     }
     if (matches.length !== 1) return invalid(`Selector must match exactly one element; found ${matches.length}: ${located}`);
     const selected = matches[0];
@@ -330,6 +459,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       name: definition.name,
       ...(settings.schema ? { schema: settings.schema } : {}),
       ...choices,
+      ...(optional ? { optional: plan(true) } : {}),
       label: definition.label,
       modelField: true,
       itemIndex: multi ? itemIndex : undefined,
@@ -355,11 +485,15 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
 }
 
 function replaceText(element, value) {
-  element.replaceChildren();
-  String(value).split('\n').forEach((line, index) => {
-    if (index) element.append(document.createElement('br'));
-    element.append(document.createTextNode(line));
+  const written = String(value);
+  // A bare cell holding a <br> would read back as only the <br>, so multiline text gets its own paragraph.
+  const container = element.matches('td, th') && written.includes('\n') ? document.createElement('p') : element;
+  container.replaceChildren();
+  written.split('\n').forEach((line, index) => {
+    if (index) container.append(document.createElement('br'));
+    container.append(document.createTextNode(line));
   });
+  if (container !== element) element.replaceChildren(container);
 }
 
 function applyChange(table, change) {
@@ -379,6 +513,16 @@ function applyChange(table, change) {
   if (change.type === 'deleteBlockRow') {
     if (!row || table.rows.length <= 2) throw fail('INVALID_CHANGE', 'At least one block item must remain.');
     row.remove();
+    return;
+  }
+  if (change.type === 'insertCellContent' || change.type === 'removeCellContent') {
+    const cell = row?.cells[change.cellIndex];
+    const child = cell?.children[change.childIndex];
+    if (!cell || (change.type === 'removeCellContent' && !child)) {
+      throw fail('INVALID_CHANGE', 'The cell content is no longer available.');
+    }
+    if (change.type === 'removeCellContent') child.remove();
+    else cell.insertBefore(parse(`<body>${change.html}`).body.firstElementChild, child ?? null);
     return;
   }
   if (change.type === 'moveBlockRow') {

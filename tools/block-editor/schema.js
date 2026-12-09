@@ -1,12 +1,17 @@
 import { normalizeBlockName } from './fields.js';
 
-const SETTINGS = ['type', 'help', 'placeholder', 'default', 'options'];
+const SETTINGS = ['type', 'help', 'placeholder', 'default', 'options', 'optional'];
 // `select` and `radio` only choose how a field with an option list is shown.
 const TYPES = new Set(['text', 'textarea', 'select', 'radio']);
 const SCALARS = new Set(['string', 'number', 'boolean']);
+const FLAGS = new Map([
+  ...['true', 'yes', 'y', '1', 'x'].map((value) => [value, true]),
+  ...['false', 'no', 'n', '0'].map((value) => [value, false]),
+]);
 
 const READERS = {
   type: (value) => (TYPES.has(value.toLowerCase()) ? value.toLowerCase() : ''),
+  optional: (value) => FLAGS.get(value.toLowerCase()) ?? '',
 };
 
 export const labelKey = (value) => `${value ?? ''}`.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -78,7 +83,8 @@ function toRule(row, index, name, variants) {
 const compareRules = (a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.rank[2] - b.rank[2]
   || a.index - b.index;
 
-/** Later matching rules override only their non-empty, valid columns. */
+// Later matching rules override only their non-empty, valid columns;
+// an explicit false `optional` clears an inherited true.
 export function resolveFieldSchema(rows, name, variant) {
   const schema = new Map();
   const block = normalizeBlockName(name);
@@ -92,7 +98,7 @@ export function resolveFieldSchema(rows, name, variant) {
     }).get(key);
     for (const setting of SETTINGS) {
       const value = (READERS[setting] ?? String)(cells.get(setting) ?? '');
-      if (value) entry[setting] = value;
+      if (value !== '') entry[setting] = value;
     }
   }
   return schema;

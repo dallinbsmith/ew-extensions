@@ -294,6 +294,65 @@ describe('block editor library parsing', () => {
     expect(matched.template.rows).to.have.length(0);
     expect(buildBlockFieldDefinitions(matched)).to.deep.equal([]);
   });
+
+  describe('optional rows', () => {
+    const cellsOf = (entry) => (Array.isArray(entry) ? entry : [entry]);
+    const rowsOf = (rows, row, cell) => rows.map((entry) => `<${row}>${cellsOf(entry).map((value) => `<${cell}>${value}</${cell}>`).join('')}</${row}>`).join('');
+    const library = (path, rows, labels, className = 'hero') => ({
+      path,
+      loadVariants: Promise.resolve(parseVariants(`<main><div><div class="${className}">${rowsOf(rows, 'div', 'div')}</div>
+        <div class="library-metadata"><div><div>fields</div><div><table><tr><td>Fields</td></tr>${rowsOf(labels, 'tr', 'td')}</table></div></div></div>
+      </div></main>`, `https://example.com/library/${path}`)),
+    });
+    const pageBlock = (rows, header = 'hero') => describeBlock({ html: `<table><tr><td>${header}</td></tr>${rowsOf(rows, 'tr', 'td')}</table>` });
+    const select = async (blocks, block, extra = {}) => (await getBlockFieldTemplate(blocks, 'hero', extra.variant || '', describer, {
+      block, isOptional: (label) => ['scale', 'size', 'theme'].includes(label.toLowerCase()), ...extra,
+    })).path;
+    const complete = () => library('complete', ['<h1>H</h1>', ['scale', '1'], ['theme color', 'dark'], ['align', 'left']],
+      ['Headline', ['IGNORE', 'Scale'], ['', 'Theme'], ['IGNORE', 'Align']]);
+    const shorter = () => library('shorter', ['<h1>H</h1>', ['align', 'left']], ['Headline', ['IGNORE', 'Align']]);
+    const covering = () => library('covering', ['<h1>H</h1>', ['scale', '1'], ['align', 'left']],
+      ['Headline', ['IGNORE', 'Scale'], ['IGNORE', 'Align']]);
+    const larger = () => library('larger', ['<h1>H</h1>', ['size', '1'], ['theme color', 'dark'], ['align', 'left']],
+      ['Headline', ['IGNORE', 'Size'], ['', 'Theme'], ['IGNORE', 'Align']]);
+    const malformed = () => library('malformed', ['<h1>H</h1>', ['scale', '1'], picture], ['Headline', ['IGNORE', 'Scale'], 'Image']);
+
+    it('breaks full-fit ties by page-row coverage, then template size, in either source order', async () => {
+      const scaled = pageBlock(['<h1>Big</h1>', ['scale', '2'], ['align', 'center']]);
+      const aligned = pageBlock(['<h1>Big</h1>', ['align', 'center']]);
+      const extra = pageBlock(['<h1>Big</h1>', ['a', 'b', 'c'], ['scale', '2'], ['align', 'center']]);
+      const paragraphs = () => library('paragraphs', ['<h1>H</h1>', '<p>B</p>', '<p>M</p>', '<p>L</p>'], ['H', 'B', 'M', 'L']);
+      const cases = [
+        [extra, paragraphs, complete, 'complete'],
+        [scaled, malformed, complete, 'complete'],
+        [aligned, shorter, complete, 'complete'],
+        [scaled, shorter, covering, 'covering'],
+        [scaled, larger, covering, 'covering'],
+      ];
+      for (const [block, a, b, expected] of cases) {
+        expect(await select([a(), b()], block)).to.equal(expected);
+        expect(await select([b(), a()], block)).to.equal(expected);
+      }
+    });
+
+    it('keeps exact variant matching and source order for legacy and multi-item ties', async () => {
+      const dark = library('dark', ['<h1>H</h1>', ['scale', '1'], ['align', 'left']],
+        ['Headline', ['IGNORE', 'Scale'], ['IGNORE', 'Align']], 'hero dark');
+      const aligned = pageBlock(['<h1>Big</h1>', ['align', 'center']]);
+      expect(await select([dark, shorter()], aligned)).to.equal('shorter');
+      expect(await select([shorter(), dark], pageBlock(['<h1>Big</h1>', ['align', 'center']], 'hero (dark)'), { variant: 'dark' }))
+        .to.equal('dark');
+      const titled = () => library('titled', ['<h1>H</h1>', ['align', 'left']], ['Title', ['IGNORE', 'Align']]);
+      expect(await select([titled(), shorter()], aligned)).to.equal('titled');
+      expect(await select([shorter(), titled()], aligned)).to.equal('shorter');
+      const cards = (path) => library(path, ['<p>One</p>', '<p>Two</p>'], ['Scale'], 'cards');
+      const multi = async (blocks) => (await getBlockFieldTemplate(blocks, 'cards', '', describer, {
+        block: pageBlock(['<p>A</p>', '<p>B</p>'], 'cards'), multi: true, isOptional: () => true,
+      })).path;
+      expect(await multi([cards('a'), cards('b')])).to.equal('a');
+      expect(await multi([cards('b'), cards('a')])).to.equal('b');
+    });
+  });
   it('keeps the first matching template when no candidate has fields', async () => {
     const items = parseVariants(`<main><div>
       <div class="cards"><div><div>First</div></div></div>

@@ -3,6 +3,7 @@ import {
   normalizeBlockName, isMultiBlockConfigured,
   buildBlockFieldDefinitions, resolveBlockFields, blockFieldStructure,
 } from './fields.js';
+import { mapBlockRows } from './rows.js';
 import { tokenKeys } from './schema.js';
 
 const libraries = new Map();
@@ -180,16 +181,29 @@ function outranks(rank, other) {
   return index >= 0 && rank[index] > other[index];
 }
 
-function fieldFit(candidate, { block, multi }) {
-  if (!('fields' in candidate.item)) return 0;
-  let definitions;
-  try { definitions = buildBlockFieldDefinitions(candidate, { multi, includeIgnored: true }); } catch { return 1; }
-  if (!block) return 2;
+export function tryFieldDefinitions(candidate, options) {
+  try { return buildBlockFieldDefinitions(candidate, options); } catch { return null; }
+}
+
+function fieldFit(candidate, { block, multi, isOptional }) {
+  if (!('fields' in candidate.item)) return { fit: 0 };
+  const definitions = tryFieldDefinitions(candidate, { multi, includeIgnored: true, isOptional });
+  if (!definitions) return { fit: 1 };
+  if (!block) return { fit: 2 };
   const fits = definitions.length
     ? resolveBlockFields(block, definitions).every((field) => !field.error)
     : blockFieldStructure(block, { multi }) === blockFieldStructure(candidate.template, { multi });
-  return fits ? 3 : 2;
+  if (!fits) return { fit: 2 };
+  const map = mapBlockRows(block, definitions);
+  return {
+    fit: 3,
+    optional: !!map,
+    tie: [map ? map.bindings.size : block.rows.length, candidate.template.rows.length],
+  };
 }
+
+// Equal full fits keep library order unless one is optional-aware: then more bound rows, then the larger template.
+const winsTie = (fit, other) => fit.fit === 3 && (fit.optional || other.optional) && outranks(fit.tie, other.tie);
 
 export async function getBlockFieldTemplate(blocks, name, variant, actions, selection = {}) {
   if (!descriptions.has(actions)) descriptions.set(actions, new Map());
@@ -213,8 +227,9 @@ export async function getBlockFieldTemplate(blocks, name, variant, actions, sele
     const keys = tokenKeys(candidate.template.variant);
     if (!keys.every((key) => wanted.has(key))) return top;
     const fit = fieldFit(candidate, selection);
-    const rank = keys.length === wanted.size ? [1, fit, 0] : [0, FALLBACK_FIT[fit], keys.length];
-    return !top || outranks(rank, top.rank) ? { candidate, rank } : top;
+    const rank = keys.length === wanted.size ? [1, fit.fit, 0] : [0, FALLBACK_FIT[fit.fit], keys.length];
+    const wins = !top || outranks(rank, top.rank) || (rank[0] && !outranks(top.rank, rank) && winsTie(fit, top.fit));
+    return wins ? { candidate, rank, fit } : top;
   }, null);
   if (!best) return null;
   return best.rank[0] ? best.candidate : { ...best.candidate, fallback: true };
