@@ -981,6 +981,26 @@ describe('block editor sidebar workflow', () => {
       await element._reloadLibrary();
     };
 
+    it('projects model rich text cells so the session compares each as one field', async () => {
+      response = () => Response.json([{
+        ...model[0],
+        fields: [
+          { component: 'richtext', name: 'body', label: 'Body', ew: { selector: ':scope > div:nth-child(2) > div', marks: ['strong'] } },
+        ],
+      }]);
+      element._loadRich = async () => {};
+      await selectHero();
+      expect(element._session.rich.cellDefinitions).to.deep.equal([{
+        type: 'richtext', rowIndex: 1, cellIndex: 0, multi: false,
+      }]);
+      const [body] = element._fields;
+      expect(body).to.include({ type: 'richtext', label: 'Body', readOnly: false });
+      response = () => Response.json(model);
+      resetBlockModelCache();
+      await element._reloadLibrary();
+      expect(element._session.rich).to.equal(null);
+    });
+
     it('validates model fields, including attribute values, at their severity', async () => {
       response = () => Response.json([{
         ...model[0],

@@ -353,6 +353,25 @@ describe('block editor library parsing', () => {
       expect(await multi([cards('b'), cards('a')])).to.equal('b');
     });
   });
+  it('ranks rich text templates with the selected rich text settings', async () => {
+    const rich = '<h3>Eyebrow</h3><h2>Heading<br>second line</h2><p>Copy with <a href="https://example.com">a link</a></p><p>More copy</p>';
+    const blocks = [
+      // Rich first: a tie keeps source order, so only a failed rich metadata build loses to plain.
+      ['rich', rich, 'Text'],
+      ['plain', '<p>Title</p><p>Body</p>', '<p>Title</p><p>Body</p>'],
+    ].map(([path, content, labels]) => ({
+      path: `/library/${path}`,
+      loadVariants: Promise.resolve(parseVariants(`<main><div>
+        <div class="intro"><div><div>${content}</div></div></div>
+        ${fieldsMetadata([labels])}
+      </div></main>`, `https://example.com/library/${path}`)),
+    }));
+    const block = describeBlock({ html: `<table><tr><td>intro</td></tr><tr><td>${rich}</td></tr></table>` });
+    const isRich = (label) => label === 'Text';
+    const matched = await getBlockFieldTemplate(blocks, 'intro', '', describer, { block, rich: isRich });
+    expect(matched.path).to.equal('/library/rich');
+    expect(buildBlockFieldDefinitions(matched, { rich: isRich }).map(({ type }) => type)).to.deep.equal(['richtext']);
+  });
   it('keeps the first matching template when no candidate has fields', async () => {
     const items = parseVariants(`<main><div>
       <div class="cards"><div><div>First</div></div></div>

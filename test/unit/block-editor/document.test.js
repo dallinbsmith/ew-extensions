@@ -315,6 +315,48 @@ describe('block editor live HTML replacement adapter', () => {
     expect(radios).to.include({ optionDisplay: 'radio', optionsKey: 'Sizes', readOnly: false });
   });
 
+  it('binds richtext to a whole cell, owns the fields inside it and rejects settings it cannot honor', () => {
+    live = '<main><div><div class="hero"><div><div><h1>Title</h1></div></div><div><div><p>One <strong>two</strong></p><p><a href="/x">Go</a></p></div></div></div></div></main>';
+    select();
+    const body = ':scope > div:nth-child(2) > div';
+    const rich = (extra = {}, ew = {}) => ({
+      component: 'richtext', name: 'body', label: 'Body', ...extra, ew: { selector: body, ...ew },
+    });
+    const [title, field, link] = resolveModelFields(latest(), {
+      id: 'hero',
+      ew: { version: 1 },
+      fields: [
+        { component: 'text', name: 'title', label: 'Title', ew: { selector: 'h1' } },
+        rich({}, { marks: ['Strong', 'link', 'strong'], styles: ['body'] }),
+        { component: 'text', name: 'link', label: 'Link', ew: { selector: 'a[href]' } },
+      ],
+    });
+    expect(title).to.include({ readOnly: false, error: '' });
+    expect(field).to.include({
+      type: 'richtext', readOnly: false, value: '<p>One <strong>two</strong></p><p><a href="/x">Go</a></p>',
+    });
+    expect(field.target).to.deep.equal({ ...latest().selectedBlock, rowIndex: 1, cellIndex: 0 });
+    expect(field.schema).to.include({ type: 'richtext' });
+    expect([field.schema.marks, field.schema.styles]).to.deep.equal([['strong', 'link'], ['body']]);
+    expect(link).to.include({ readOnly: true, error: 'This content is edited by the rich text field Body.' });
+    const error = (definition) => resolveModelFields(latest(), { id: 'hero', ew: { version: 1 }, fields: [definition] })[0].error;
+    expect([
+      rich({}, { selector: `${body} > p:first-child` }),
+      rich({}, { selector: `${body} > p > a[href]` }),
+      rich({ required: true }, { severity: 'warning' }),
+      rich({}, { optional: true }),
+      rich({}, { marks: 'strong' }),
+      { component: 'text', name: 'title', label: 'Title', ew: { selector: 'h1', marks: ['strong'] } },
+    ].map(error)).to.deep.equal([
+      'A richtext field\'s ew.selector must select a whole cell.',
+      'A richtext field\'s ew.selector must select a whole cell.',
+      'Unsupported model settings for richtext: required, ew.severity.',
+      'Rich text fields can only be optional as a whole row ("row").',
+      'Model ew.marks and ew.styles must be lists of names.',
+      'Model ew.marks and ew.styles need a richtext component.',
+    ]);
+  });
+
   it('maps required, validation and ew.severity to validation rules and rejects invalid ones', () => {
     select();
     const field = (extra, ew = {}) => ({
@@ -498,6 +540,14 @@ describe('block editor live HTML replacement adapter', () => {
     actions = createDocumentActions(sdk);
     expect(actions.codeOrigin).to.equal('https://main--site--org.preview.da.live');
   });
+
+  it('ignores DA editor markup in the live document', () => {
+    select(0, `<main><div><div class="hero"><div><div><h2 data-prose-index="4">One<br class="ProseMirror-yjs-selection" style="color: red">two</h2><p data-prose-index="9">Hi<span class="ProseMirror-yjs-cursor">Ann</span></p></div></div></div></div></main>`);
+    const [cell] = latest().blocks[0].rows[0].cells;
+    expect(cell.richReadOnly).to.equal(false);
+    expect(cell.html).to.equal('<h2>One<br>two</h2><p>Hi</p>');
+  });
+
   it('reads library configuration through authenticated fetching, not document source', async () => {
     const config = await actions.getEditorConfig();
     expect(config.configs).to.have.length(2);

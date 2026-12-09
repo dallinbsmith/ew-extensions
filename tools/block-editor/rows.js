@@ -240,7 +240,7 @@ export const rowDefaultValues = (record, defaultFor = () => undefined) => record
   .flatMap(({ cellIndex, fieldIndex, label }) => {
     const descriptor = record.cells[cellIndex].fields[fieldIndex];
     const value = defaultFor(label);
-    if (descriptor.type !== 'text' || descriptor.readOnly || (record.key && cellIndex !== 1)
+    if (descriptor?.type !== 'text' || descriptor.readOnly || (record.key && cellIndex !== 1)
       || value === undefined || value === '') return [];
     return [{ cellIndex, fieldIndex, value }];
   });

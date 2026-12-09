@@ -1,13 +1,34 @@
 import { normalizeBlockName } from './fields.js';
 import { getBlockTableHtml } from './library.js';
+import { inspectRichHtml } from './rich-html.js';
 import { splitTokens, variantGroup } from './schema.js';
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
+// DA's live HTML carries editor-only markup: prose indexes, ProseMirror widgets and collaborators'
+// cursor and selection decorations. None of it is content, so it is dropped before anything reads it.
+const parseLive = (html) => {
+  const doc = parse(html);
+  doc.querySelectorAll('.ProseMirror-yjs-cursor, .ProseMirror-trailingBreak, .ProseMirror-separator')
+    .forEach((element) => element.remove());
+  doc.querySelectorAll('span.ProseMirror-yjs-selection').forEach((span) => span.replaceWith(...span.childNodes));
+  doc.querySelectorAll('.ProseMirror-yjs-selection').forEach((element) => {
+    element.removeAttribute('class');
+    element.removeAttribute('style');
+  });
+  doc.querySelectorAll('[data-prose-index]').forEach((element) => element.removeAttribute('data-prose-index'));
+  return doc;
+};
 const text = (value) => value.replace(/\s+/g, ' ').trim();
 const targetFor = (index, extra = {}) => ({ attribute: 'source-block', index, ...extra });
 const sourceRows = new WeakMap();
 const sourceCells = new WeakMap();
+let richCodec;
+// The ProseMirror codec loads only when a rich text cell is written.
+const loadRichCodec = () => {
+  richCodec ??= import('./rich-text-schema.js').catch((error) => { richCodec = undefined; throw error; });
+  return richCodec;
+};
 export const IMAGE_FILE_TYPES = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -100,14 +121,21 @@ export function describeBlock({ html, index = 0 }) {
   const variant = match?.[2] || '';
   const target = targetFor(index);
   const rows = [...table.rows].slice(1).map((row, rowIndex) => ({
-    cells: [...row.cells].map((cell, cellIndex) => ({
-      colspan: cell.colSpan,
-      rowspan: cell.rowSpan,
-      fields: contentFields(cell).map((element, fieldIndex) => ({
-        ...describeField(element, { ...target, rowIndex, cellIndex, fieldIndex }),
-        ...(dropsText(cell) ? { partial: true } : {}),
-      })),
-    })),
+    cells: [...row.cells].map((cell, cellIndex) => {
+      const rich = inspectRichHtml(cell);
+      return {
+        colspan: cell.colSpan,
+        rowspan: cell.rowSpan,
+        fields: contentFields(cell).map((element, fieldIndex) => ({
+          ...describeField(element, { ...target, rowIndex, cellIndex, fieldIndex }),
+          ...(dropsText(cell) ? { partial: true } : {}),
+        })),
+        html: rich.ok ? rich.key : cell.innerHTML,
+        richTarget: { ...target, rowIndex, cellIndex },
+        richReadOnly: !rich.ok,
+        richUses: rich.uses ?? [],
+      };
+    }),
   }));
   rows.forEach((row) => {
     if (row.cells.length !== 2) return;
@@ -147,8 +175,30 @@ function fieldElement(table, target) {
 export const MODEL_FIELD_KEYS = new Set([
   'component', 'name', 'label', 'valueType', 'description', 'placeholder', 'options', 'required', 'validation', 'ew',
 ]);
-export const MODEL_FIELD_EW_KEYS = new Set(['selector', 'default', 'options', 'optional', 'template', 'severity']);
-const MODEL_COMPONENTS = new Set(['text', 'textarea', 'number', 'reference', 'select', 'radio-group']);
+export const MODEL_FIELD_EW_KEYS = new Set([
+  'selector', 'default', 'options', 'optional', 'template', 'severity', 'marks', 'styles',
+]);
+const MODEL_COMPONENTS = new Set(['text', 'textarea', 'number', 'richtext', 'reference', 'select', 'radio-group']);
+const RICH_UNSUPPORTED = ['placeholder', 'required', 'validation'];
+
+// UE `richtext` edits a whole cell. `ew.marks`/`ew.styles` are the sheet's marks/styles lists;
+// unknown tokens are reported by the editor, as in the sheet.
+function modelRichSettings(definition) {
+  const { ew = {} } = definition;
+  const rich = definition.component === 'richtext';
+  const lists = ['marks', 'styles'].filter((key) => ew[key] !== undefined);
+  if (!rich) return lists.length ? { error: 'Model ew.marks and ew.styles need a richtext component.' } : {};
+  const unsupported = [
+    ...RICH_UNSUPPORTED.filter((key) => definition[key] !== undefined),
+    ...(ew.severity === undefined ? [] : ['ew.severity']),
+  ];
+  if (unsupported.length) return { error: `Unsupported model settings for richtext: ${unsupported.join(', ')}.` };
+  if (ew.optional === true) return { error: 'Rich text fields can only be optional as a whole row ("row").' };
+  const list = (value) => Array.isArray(value) && value.every((token) => typeof token === 'string' && token.trim());
+  if (lists.some((key) => !list(ew[key]))) return { error: 'Model ew.marks and ew.styles must be lists of names.' };
+  const read = (key) => [...new Set((ew[key] ?? []).map((token) => token.trim().toLowerCase()))];
+  return { rules: { type: 'richtext', marks: read('marks'), styles: read('styles') } };
+}
 // UE `classes` fields write block variant tokens to the block header instead of content.
 const isClassesField = (definition) => /^classes(?:_|$)/.test(definition?.name ?? '');
 const CLASSES_KEYS = new Set(['component', 'name', 'label', 'description', 'options']);
@@ -228,7 +278,9 @@ function modelFieldSchema(definition) {
   if (value !== undefined && !DEFAULT_TYPES.has(typeof value)) {
     return { error: 'Model ew.default must be text, a number or true/false.' };
   }
-  const { error, rules } = modelValidation(definition);
+  const rich = modelRichSettings(definition);
+  if (rich.error) return rich;
+  const { error, rules } = rich.rules ? { rules: rich.rules } : modelValidation(definition);
   if (error) return { error };
   const help = description.trim();
   const hint = placeholder.trim();
@@ -491,6 +543,29 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     }
     if (matches.length !== 1) return invalid(`Selector must match exactly one element; found ${matches.length}: ${located}`);
     const selected = matches[0];
+    if (definition.component === 'richtext') {
+      const place = locate(root, selected);
+      const cell = place.cell === selected && !attribute && (!multi || place.row === scope)
+        ? block.rows[place.rowIndex]?.cells[place.cellIndex] : null;
+      if (!cell?.richTarget) return invalid('A richtext field\'s ew.selector must select a whole cell.');
+      return {
+        type: 'richtext',
+        key: `model-${model.id}-${definition.name}-${JSON.stringify(cell.richTarget)}`,
+        name: definition.name,
+        label: definition.label,
+        target: cell.richTarget,
+        value: cell.html,
+        readOnly: cell.richReadOnly,
+        uses: cell.richUses,
+        items: [],
+        schema: settings.schema,
+        ...(optional ? { optional: plan(true) } : {}),
+        modelField: true,
+        itemIndex: multi ? itemIndex : undefined,
+        property: 'value',
+        error: '',
+      };
+    }
     const candidate = candidates.find(({ element, field }) => (
       element === selected
       || (field.type === 'image' && element.querySelector('img') === selected)
@@ -521,8 +596,16 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       error: field.readOnly ? 'This content cannot be edited safely with the current controls.' : '',
     };
   }));
+  const richCells = fields.filter((field) => field.type === 'richtext' && field.target);
   fields.forEach((field) => {
     if (!field.target) return;
+    const owner = field.type !== 'richtext' && richCells.find(({ target }) => (
+      target.rowIndex === field.target.rowIndex && target.cellIndex === field.target.cellIndex));
+    if (owner) {
+      field.readOnly = true;
+      field.error = `This content is edited by the rich text field ${owner.label}.`;
+      return;
+    }
     const duplicates = fields.filter((other) => (
       other.target && JSON.stringify(other.target) === JSON.stringify(field.target)
       && other.property === field.property
@@ -549,7 +632,7 @@ function replaceText(element, value) {
   if (container !== element) element.replaceChildren(container);
 }
 
-function applyChange(table, change) {
+function applyChange(table, change, codec) {
   const { target } = change;
   const row = table.rows[change.rowIndex + 1];
   if (change.type === 'setBlockVariant') {
@@ -584,6 +667,17 @@ function applyChange(table, change) {
     if (!moved || change.to < 0 || change.to > rows.length) throw fail('INVALID_CHANGE', 'Invalid row destination.');
     rows.splice(change.to, 0, moved);
     rows.forEach((entry) => table.tBodies[0].append(entry));
+    return;
+  }
+  if (change.type === 'setCellHtml') {
+    const cell = table.rows[target.rowIndex + 1]?.cells[target.cellIndex];
+    if (!cell) throw fail('INVALID_CHANGE', 'The field is no longer available.');
+    if (!codec.checkRichHtml(cell).ok) {
+      throw fail('READ_ONLY', 'This cell has content the rich text editor cannot preserve.');
+    }
+    const value = codec.checkRichHtml(change.value);
+    if (!value.ok) throw fail('INVALID_CHANGE', `Unsupported rich text: ${value.reason}`);
+    cell.replaceChildren(...[...value.container.childNodes].map((node) => cell.ownerDocument.importNode(node, true)));
     return;
   }
   const element = fieldElement(table, target);
@@ -634,6 +728,13 @@ function writeTable(element, table, change) {
   if (element.tagName === 'TABLE') {
     element.replaceWith(table);
     return table;
+  }
+  if (change.type === 'setCellHtml') {
+    // Patch only the source cell so the rest of the block keeps its markup and whitespace.
+    const cell = table.rows[change.target.rowIndex + 1].cells[change.target.cellIndex];
+    const nodes = [...cell.childNodes].map((node) => element.ownerDocument.importNode(node, true));
+    sourceCells.get(cell).replaceChildren(...nodes);
+    return element;
   }
   if (change.type === 'setBlockVariant') {
     const { name, variant } = describeBlock({ html: table.outerHTML });
@@ -740,7 +841,7 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
         throw fail('INVALID_LIVE', 'The host did not provide a valid live document and block selection.');
       }
       if (!live || live.html !== html) {
-        const doc = parse(html);
+        const doc = parseLive(html);
         if (!doc.querySelector('main')) throw fail('INVALID_LIVE', 'The live document has no main content.');
         const elements = sourceBlocks(doc);
         const blocks = elements.map((element, blockIndex) => {
@@ -764,7 +865,7 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
       const change = { type: 'setImage', target: request.target };
       const guarded = { ...request, changes: [change] };
       assertRequest(guarded);
-      const element = sourceBlocks(parse(live.html))[live.index];
+      const element = sourceBlocks(parseLive(live.html))[live.index];
       const field = fieldElement(blockTable(element), request.target);
       const descriptor = field && describeField(field, request.target);
       if (descriptor?.type !== 'image' || descriptor.readOnly) {
@@ -801,13 +902,16 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
       assertRequest(request);
       busy = true;
       try {
+        const rich = request.changes.some((change) => change.type === 'setCellHtml');
+        const codec = rich ? await loadRichCodec() : null;
+        if (codec) assertRequest(request);
         const expected = { html: live.html, blockIndex: live.index };
-        const doc = parse(live.html);
+        const doc = parseLive(live.html);
         const elements = sourceBlocks(doc);
         let element = elements[live.index];
         request.changes.forEach((change) => {
           const table = blockTable(element);
-          applyChange(table, change);
+          applyChange(table, change, codec);
           element = writeTable(element, table, change);
         });
         const result = await sdk.actions.sendHTML(element.outerHTML, { replace: true, expected });

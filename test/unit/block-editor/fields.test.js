@@ -1,7 +1,7 @@
 import { expect } from '@esm-bundle/chai';
 import {
   buildBlockFieldDefinitions, resolveBlockFields, isMultiBlockConfigured,
-  processBlockOptions, EditorSession, sameTarget, blockFieldStructure, resolveFieldOptions,
+  processBlockOptions, EditorSession, sameTarget, blockFieldStructure, resolveFieldOptions, richProjection,
 } from '../../../tools/block-editor/fields.js';
 import {
   matchFieldCount, mapBlockRows, planRowInsertion, planRowRemoval,
@@ -370,13 +370,31 @@ describe('revision-bound draft lifecycle', () => {
       expect(session.edit(field, 'value', 'Typing').conflict).to.equal(false);
     });
 
-    it('does not mistake a newer conflicting snapshot for its own acknowledgement', () => {
-      const edit = session.edit(field, 'value', 'Typing');
+    it('treats a plain-text value stored differently from what was sent as a conflict', () => {
+      const edit = session.edit(field, 'value', 'Typing ');
       session.draft(field, 'value', 'More typing');
-      session.receive(state(2, [['Remote title', 'Caption']]));
-      expect(session.acknowledge(edit, 'value', 'Typing')).to.equal(false);
+      session.receive(state(2, [['Typing', 'Caption']]));
+      expect(session.acknowledge(edit, 'value', 'Typing ')).to.equal(false);
       expect(session.edit(field, 'value', 'More typing').conflict).to.equal(true);
       expect(session.value(field, 'value')).to.equal('More typing');
+    });
+
+    it('accepts the markup DA stores for a rich-text save as the new base', () => {
+      const richTarget = { ...blockTarget, rowIndex: 0, cellIndex: 0 };
+      const richState = (revision, html) => {
+        const next = state(revision);
+        Object.assign(next.blocks[0].rows[0].cells[0], { html, richTarget, richReadOnly: false });
+        return next;
+      };
+      session = new EditorSession();
+      session.rich = { definitions: [], cellDefinitions: [{ rowIndex: 0, cellIndex: 0 }], multi: false };
+      session.receive(richState(1, '<p>Old</p>'));
+      const rich = { type: 'richtext', value: '<p>Old</p>', target: richTarget };
+      session.draft(rich, 'value', '<p><b>New </b></p>');
+      const edit = session.edit(rich, 'value', '<p><b>New </b></p>');
+      session.receive(richState(2, '<p><b>New</b> </p>'));
+      expect(session.acknowledge(edit, 'value', '<p><b>New </b></p>')).to.equal(true);
+      expect(session.drafts.size).to.equal(0);
     });
 
     it('does not let an older no-op blur delete newer queued typing', () => {
@@ -553,6 +571,37 @@ describe('block editor optional rows', () => {
     const [, missing] = resolveBlockFields(page(['<h1>H</h1>', ['scale', '2']]), hero()).filter((f) => f.label !== 'Scale');
     expect(missing).to.include({ label: 'Align', readOnly: true, target: null, rowStatus: 'invalid' });
     expect(missing.error).to.not.equal('');
+  });
+
+  it('maps a rich text row next to an optional row and keeps it editable', () => {
+    const definitions = buildBlockFieldDefinitions({
+      template: page(['<p>Body</p>', '<p>Note</p>']),
+      item: { fields: metadata(`<tr><td>Fields</td></tr>${trs(['Body', 'Note'])}`) },
+    }, { isOptional: (label) => label === 'Note', rich: (label) => label === 'Body' });
+    [[['<p>Long <strong>story</strong></p>', '<p>Small print</p>'], { 0: 0, 1: 1 }, []], [['<p>Only</p>'], { 0: 0 }, [1]]]
+      .forEach(([rows, bindings, absent]) => {
+        expect(rowMap(rows, definitions)).to.deep.equal([bindings, absent, [], []]);
+        const [body] = resolveBlockFields(page(rows), definitions);
+        expect(body).to.include({ type: 'richtext', readOnly: false, error: '' });
+        expect(body.target).to.deep.equal({ attribute: 'source-block', index: 0, rowIndex: 0, cellIndex: 0 });
+      });
+  });
+
+  it('compares a rich draft on the page row its optional row is bound to', () => {
+    const definitions = buildBlockFieldDefinitions({
+      template: page([['body', '<p>Text</p>'], ['theme', 'dark']]),
+      item: { fields: metadata(`<tr><td>Fields</td></tr>${trs([['IGNORE', 'Body'], ['IGNORE', 'Theme']])}`) },
+    }, { isOptional: (label) => label === 'Body', rich: (label) => label === 'Body' });
+    const current = page([['theme', 'dark'], ['body', '<p>Text</p>']]);
+    const session = new EditorSession();
+    session.rich = richProjection(definitions);
+    session.receive({
+      documentId: 'doc', revision: 1, editable: true, selectedBlock: current.target, blocks: [current],
+    });
+    const body = resolveBlockFields(current, definitions).find((field) => field.type === 'richtext');
+    expect(body).to.include({ readOnly: false, value: '<p>Text</p>' });
+    session.draft(body, 'value', '<p>New</p>');
+    expect(session.edit(body, 'value', '<p>New</p>').conflict).to.equal(false);
   });
 
   it('stays inactive for multi items, IGNORE-only optional labels and non-optional templates', () => {

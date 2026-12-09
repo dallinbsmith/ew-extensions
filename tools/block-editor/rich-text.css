@@ -1,0 +1,40 @@
+:host {
+  display: block;
+}
+
+.ew-rich-text-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-block-end: 4px;
+}
+
+.ew-rich-text-input {
+  min-height: 4lh;
+  padding: 6px 8px;
+  border: 1px solid #8f8f8f;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+/* Sites render em as a muted second tone, not italic. */
+.ew-rich-text-input em {
+  font-style: normal;
+  color: #6e6e6e;
+}
+
+.ew-rich-text-input:focus-visible {
+  outline: 2px solid #3b63fb;
+  outline-offset: 1px;
+}
+
+.ew-rich-text-input[contenteditable='false'] {
+  opacity: 0.6;
+}
+
+.ew-rich-text-form {
+  display: grid;
+  gap: 4px;
+  margin-block-end: 4px;
+}

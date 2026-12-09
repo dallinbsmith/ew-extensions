@@ -1,10 +1,12 @@
 import { normalizeBlockName } from './fields.js';
 
 // required/min/max/severity are validation rules; they stay absent until a valid cell sets them.
-const SETTINGS = ['type', 'help', 'placeholder', 'default', 'options', 'optional', 'required', 'min', 'max', 'severity'];
+const SETTINGS = [
+  'type', 'help', 'placeholder', 'default', 'options', 'optional', 'required', 'min', 'max', 'severity', 'marks', 'styles',
+];
 // `select` and `radio` only choose how a field with an option list is shown.
 // `number` only switches validation to numeric syntax and range; it does not change the control.
-const TYPES = new Set(['text', 'textarea', 'select', 'radio', 'number']);
+const TYPES = new Set(['text', 'textarea', 'select', 'radio', 'number', 'richtext']);
 const SCALARS = new Set(['string', 'number', 'boolean']);
 const FLAGS = new Map([
   ...['true', 'yes', 'y', '1', 'x'].map((value) => [value, true]),
@@ -19,11 +21,17 @@ function parseDecimal(text) {
   return Number.isFinite(number) ? number : null;
 }
 
+export const splitTokens = (text) => (typeof text === 'string'
+  ? text.split(',').map((token) => token.trim()).filter(Boolean) : []);
+
 // toString() writes very small or large numbers with an exponent, which DECIMAL would later reject.
 const readNumber = (value) => {
   const normalized = parseDecimal(value)?.toString() ?? '';
   return !normalized || DECIMAL.test(normalized) ? normalized : value;
 };
+// Rich text `marks`/`styles` are unique lowercase tokens; unknown ones are reported by the editor.
+// A cell of only commas is an empty list: it clears an inherited restriction, allowing everything.
+const readList = (value) => (value.trim() ? [...new Set(splitTokens(value.toLowerCase()))] : '');
 const READERS = {
   type: (value) => (TYPES.has(value.toLowerCase()) ? value.toLowerCase() : ''),
   optional: (value) => FLAGS.get(value.toLowerCase()) ?? '',
@@ -31,12 +39,11 @@ const READERS = {
   min: readNumber,
   max: readNumber,
   severity: (value) => (SEVERITIES.has(value.toLowerCase()) ? value.toLowerCase() : ''),
+  marks: readList,
+  styles: readList,
 };
 
 export const labelKey = (value) => `${value ?? ''}`.trim().toLowerCase().replace(/\s+/g, ' ');
-
-export const splitTokens = (text) => (typeof text === 'string'
-  ? text.split(',').map((token) => token.trim()).filter(Boolean) : []);
 
 const tokens = (value) => [...new Set(splitTokens(value).map(normalizeBlockName).filter(Boolean))];
 

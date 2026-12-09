@@ -8,8 +8,44 @@ export const normalizeForSlashMenu = (value) => value?.toLowerCase().trim().repl
 export const targetKey = (target) => JSON.stringify(target);
 export const sameTarget = (a, b) => !!a && !!b && a.attribute === b.attribute && a.index === b.index;
 
-export function blockFieldStructure(block, { multi = false, includeRowKeys = false } = {}) {
-  const rows = multi ? (block?.rows || []).slice(0, 1) : block?.rows || [];
+const richField = (cell) => ({
+  type: 'richtext', value: cell.html, target: cell.richTarget, readOnly: cell.richReadOnly,
+});
+
+const richCellKey = (multi, rowIndex, cellIndex) => `${multi ? '*' : rowIndex}-${cellIndex}`;
+
+export function richProjection(definitions) {
+  const rich = definitions.filter((definition) => definition.type === 'richtext');
+  return rich.length ? { definitions, cellDefinitions: rich, multi: rich[0].multi } : null;
+}
+
+// A rich cell is compared as a single field, so saving it does not look like a structure change.
+// Optional rows move a rich row on the page, so each set of rows finds its own bound page row.
+function projectRows(rows, rich) {
+  if (!rich) return rows;
+  const map = mapBlockRows({ rows }, rich.definitions);
+  const cells = new Set(rich.cellDefinitions.map(({ multi, rowIndex, cellIndex }) => (
+    richCellKey(multi, map ? map.bindings.get(rowIndex) : rowIndex, cellIndex))));
+  return rows.map((row, rowIndex) => ({
+    ...row,
+    cells: row.cells.map((cell, cellIndex) => (
+      cells.has(richCellKey(rich.multi, rowIndex, cellIndex)) ? { ...cell, fields: [richField(cell)] } : cell
+    )),
+  }));
+}
+
+function projectSnapshot(snapshot, rich) {
+  if (!rich || !snapshot?.blocks) return snapshot;
+  return {
+    ...snapshot,
+    blocks: snapshot.blocks.map((block) => (sameTarget(block.target, snapshot.selectedBlock)
+      ? { ...block, rows: projectRows(block.rows, rich) } : block)),
+  };
+}
+
+export function blockFieldStructure(block, { multi = false, includeRowKeys = false, rich = null } = {}) {
+  const projected = projectRows(block?.rows || [], rich);
+  const rows = multi ? projected.slice(0, 1) : projected;
   const shape = rows.map((row) => row.cells.map((cell) => {
     const types = cell.fields.map((field) => field.type);
     const images = cell.fields.filter((field) => field.type === 'image').length;
@@ -20,7 +56,7 @@ export function blockFieldStructure(block, { multi = false, includeRowKeys = fal
 }
 
 export function buildBlockFieldDefinitions(match, {
-  multi = false, includeIgnored = false, isOptional,
+  multi = false, includeIgnored = false, isOptional, rich = () => false,
 } = {}) {
   if (!match || !('fields' in match.item)) return [];
   const { item, template } = match;
@@ -47,6 +83,23 @@ export function buildBlockFieldDefinitions(match, {
     [...row.cells].forEach((cell, cellIndex) => {
       const labels = cell.children.length
         ? [...cell.children].map((el) => el.textContent.trim()) : [cell.textContent.trim()];
+      if (labels.some(rich)) {
+        if (labels.length !== 1) throw new Error('A rich text field must be the only field in its cell.');
+        // A rich cell holds any content, so it fits every page cell when rows are mapped.
+        layoutRow.cells.push({ labels, fields: [] });
+        layoutRow.definitions.push(definitions.length);
+        definitions.push({
+          key: `${rowIndex}-${cellIndex}-rich`,
+          label: labels[0],
+          rowIndex,
+          cellIndex,
+          type: 'richtext',
+          multi,
+          rowCount: template.rows.length,
+          cellCount: templateRow.cells.length,
+        });
+        return;
+      }
       const fields = matchFieldCount(templateRow.cells[cellIndex].fields, labels.length);
       if (labels.length !== fields.length) throw new Error('Block field names do not match the library template content.');
       layoutRow.cells.push({ labels, fields });
@@ -78,25 +131,41 @@ const ROW_ERRORS = {
   invalid: 'This row is missing or cannot be told apart from similar rows in the selected block.',
 };
 
+const MISMATCH = 'This field does not match the selected block structure.';
+
+const resolveRichField = (definition, cell, matches, fallbackKey) => ({
+  ...definition,
+  key: matches ? targetKey(cell.richTarget) : fallbackKey,
+  target: matches ? cell.richTarget : null,
+  value: matches ? cell.html : '',
+  readOnly: !matches || cell.richReadOnly,
+  uses: matches ? cell.richUses : [],
+  items: [],
+  error: matches ? '' : MISMATCH,
+});
+
 function resolveMappedFields(block, definitions, map) {
   return definitions.flatMap((definition) => {
     if (map.absent.has(definition.rowIndex)) return [];
     const pageRowIndex = map.bindings.has(definition.rowIndex) ? map.bindings.get(definition.rowIndex) : null;
     const row = pageRowIndex === null ? undefined : block.rows[pageRowIndex];
     const cell = row?.cells[definition.cellIndex];
+    const rowState = { pageRowIndex, rowStatus: row ? 'present' : 'invalid', itemIndex: undefined };
+    if (definition.type === 'richtext') {
+      const matches = row?.cells.length === definition.cellCount && !!cell?.richTarget;
+      const field = resolveRichField(definition, cell, matches, `row-${definition.key}`);
+      return [{ ...field, ...rowState, error: row ? field.error : ROW_ERRORS.invalid }];
+    }
     const fields = matchFieldCount(cell?.fields || [], definition.fieldCount);
     const field = fields[definition.fieldIndex];
     const matches = !!row && row.cells.length === definition.cellCount
       && fields.length >= definition.fieldCount && field?.type === definition.type;
-    let error = '';
-    if (!row) error = ROW_ERRORS.invalid;
-    else if (!matches) error = 'This field does not match the selected block structure.';
+    const error = matches || !row ? '' : MISMATCH;
     return [{
       ...definition,
       ...(matches ? field : { value: '', readOnly: true }),
       key: matches && field.target ? targetKey(field.target) : `row-${definition.key}`,
       target: matches ? field.target : null,
-      itemIndex: undefined,
       multiline: definition.multiline || field?.multiline,
       items: matches && field.type === 'list' ? (field.items || []).map((entry, index) => ({
         ...entry,
@@ -104,9 +173,8 @@ function resolveMappedFields(block, definitions, map) {
         label: `Item ${index + 1}`,
         multiline: entry.multiline || definition.itemMultiline?.[index] || definition.itemMultiline?.[0],
       })) : [],
-      error,
-      pageRowIndex,
-      rowStatus: row ? 'present' : 'invalid',
+      ...rowState,
+      error: row ? error : ROW_ERRORS.invalid,
     }];
   });
 }
@@ -119,6 +187,14 @@ export function resolveBlockFields(block, definitions, { itemIndex = 0 } = {}) {
     const rowIndex = definition.multi ? itemIndex : definition.rowIndex;
     const row = block.rows[rowIndex];
     const cell = row?.cells[definition.cellIndex];
+    if (definition.type === 'richtext') {
+      const matches = (definition.multi || block.rows.length === definition.rowCount)
+        && row?.cells.length === definition.cellCount && !!cell?.richTarget;
+      return {
+        ...resolveRichField(definition, cell, matches, `${rowIndex}-${definition.key}`),
+        itemIndex: definition.multi ? itemIndex : undefined,
+      };
+    }
     const fields = matchFieldCount(cell?.fields || [], definition.fieldCount);
     const field = fields[definition.fieldIndex];
     const matches = (definition.multi || block.rows.length === definition.rowCount)
@@ -255,6 +331,7 @@ function canIdentifyField(before, after, target, edit) {
   if (!samePosition(previousCells, currentCells, target.cellIndex, cellLayout, cellContent, edit)) {
     return false;
   }
+  if (target.fieldIndex === undefined) return true;
   const previousFields = previousCells[target.cellIndex].fields;
   const currentFields = currentCells[target.cellIndex].fields;
   if (!samePosition(previousFields, currentFields, target.fieldIndex, fieldLayout, fieldContent, edit)) {
@@ -312,11 +389,12 @@ export class EditorSession {
   }
 
   _rebase(draft, edit) {
-    const current = snapshotField(this.snapshot, draft.target);
+    const snapshot = projectSnapshot(this.snapshot, this.rich);
+    const current = snapshotField(snapshot, draft.target);
     const unchanged = current
       ? !current.readOnly && JSON.stringify(fieldLayout(current)) === draft.layout
         && current[draft.property] === draft.base
-        && canIdentifyField(draft.snapshot, this.snapshot, draft.target, edit)
+        && canIdentifyField(projectSnapshot(draft.snapshot, this.rich), snapshot, draft.target, edit)
       : this.snapshot === draft.snapshot && !this.snapshot?.blocks;
     if (unchanged) Object.assign(draft, this.capture(draft.target), { snapshot: this.snapshot });
     return unchanged;
@@ -343,19 +421,20 @@ export class EditorSession {
   acknowledge(edit, property, value) {
     const draft = this.drafts.get(edit.key);
     if (!draft || draft !== edit.draft) return false;
-    const current = snapshotField(this.snapshot, draft.target);
-    if (!current || current.readOnly || current[property] !== value
-      || !canIdentifyField(edit.snapshot, this.snapshot, draft.target, {
-        target: draft.target, property, value,
-      })) return false;
-    draft.base = value;
+    const snapshot = projectSnapshot(this.snapshot, this.rich);
+    const current = snapshotField(snapshot, draft.target);
+    // DA rewrites rich markup as it stores it, so for rich text the stored value becomes the base.
+    // Plain text must come back exactly as sent; anything else is someone else's edit.
+    if (!current || current.readOnly || (current.type !== 'richtext' && current[property] !== value)) return false;
+    const own = { target: draft.target, property, value: current[property] };
+    if (!canIdentifyField(projectSnapshot(edit.snapshot, this.rich), snapshot, draft.target, own)) return false;
+    draft.base = own.value;
     Object.assign(draft, this.capture(draft.target), { snapshot: this.snapshot });
     if (draft.value === value) this.drafts.delete(edit.key);
     this.drafts.forEach((pending) => {
       if (pending === draft) return;
       const ownEdit = pending.revision === edit.request.revision
-        && pending.liveBlockSignature === edit.request.liveBlockSignature
-        ? { target: draft.target, property, value } : undefined;
+        && pending.liveBlockSignature === edit.request.liveBlockSignature ? own : undefined;
       this._rebase(pending, ownEdit);
     });
     return true;
