@@ -99,6 +99,13 @@ independent switches, with inline `options`; `label` is the group name. They
 take no `ew` settings. In model mode these fields replace the options sheet's
 `variant:` rows; the groups otherwise behave exactly as described under
 [Variant groups](#variant-groups).
+A `boolean` field named `classes_<token>` is an on/off switch (see [Field settings](#field-settings))
+for that one token, as in EDS: `{"component": "boolean", "name": "classes_bleed",
+"label": "Full bleed", "valueType": "boolean"}` adds `bleed` to the header when
+on and removes it when off. The token is the name without `classes_`, matched
+case-insensitively. Only `description` (shown under the switch) and
+`valueType` (which must be `boolean`) are allowed besides the required keys. In
+model mode these fields replace the fields sheet's `boolean` rows.
 `component`, `name`, `label` and `ew.selector` are required. Optional
 `description` (help text under the control), `placeholder` and `ew.default`
 (shown as "Default: …"; never written to the page) work like the field settings
@@ -327,19 +334,21 @@ whose items use an option list, **Add item** starts the new item at the first op
 ### Field settings
 
 To guide authors, add a `fields` sheet to the block library index. Each row adds
-settings to one field, identified by its label in the block's **Fields** metadata.
+settings to one field, identified by its label in the block's **Fields** metadata,
+or defines an on/off switch that toggles a variant token, with its own label.
 Keep the blocks sheet first in the index; `fields` is an additional sheet, like
 `options`.
 
-| block | variant | field | type | help | placeholder | default | options | optional |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| all | | Title | | Keep titles under 60 characters. | | | | |
-| hero | | Title | | | Enter a headline | | | |
-| hero | dark | Call to action | textarea | Shown on the dark background. | | Learn more | | |
-| hero, cards | dark, large | Title | | Use a short title on large dark blocks. | | | | |
-| cards | | Tag | | Shown on the card corner. | Choose a size | m | Size | |
-| hero | | Badge size | select | | | | Size | |
-| hero | | Scale | | Adjust the scale. | | 1.2 | | yes |
+| block | variant | field | type | help | placeholder | default | options | token | optional |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| all | | Title | | Keep titles under 60 characters. | | | | | |
+| hero | | Title | | | Enter a headline | | | | |
+| hero | dark | Call to action | textarea | Shown on the dark background. | | Learn more | | | |
+| hero, cards | dark, large | Title | | Use a short title on large dark blocks. | | | | | |
+| cards | | Tag | | Shown on the card corner. | Choose a size | m | Size | | |
+| hero | | Badge size | select | | | | Size | | |
+| hero | | Bleed | boolean | Extend to the edges. | | | | bleed | |
+| hero | | Scale | | Adjust the scale. | | 1.2 | | | yes |
 
 - `block` is a comma-separated list of block names, or `all` for every block.
   Names are matched like block names elsewhere: case, spaces, hyphens and
@@ -347,14 +356,18 @@ Keep the blocks sheet first in the index; `fields` is an additional sheet, like
 - `variant` is optional. A comma-separated list of variant tokens applies the row
   only when the block has **all** of those tokens, in any order or case.
 - `field` matches a Fields label, ignoring case and extra spaces. Fields that share
-  a label share its settings. Labels with no matching field are ignored.
+  a label share its settings. Labels with no matching field are ignored, except
+  switches, which need no Fields cell.
 - `type` is optional. `text` keeps the field's current control. `textarea` shows a
   multi-line text box for a single-line text field. `number` only validates the
   value as a number; it does not change the control. A field that is already
   multi-line is never narrowed to one line, and dropdowns, lists and images keep
   their controls. For a field with an option list, `select` shows a dropdown and
   `radio` shows radio buttons; this overrides the list's own `type` on the
-  `options` sheet. Any other value is ignored for now.
+  `options` sheet. `boolean` with a `token` shows an on/off switch that adds or
+  removes that variant token in the block header (see below). It does not store
+  a true/false value in a cell and never changes a content field with the same
+  label, so give the switch its own label. Any other value is ignored for now.
 - `options` is optional. It names a `key` on the `options` sheet, and any text
   field then offers only that list's choices, ahead of a key/value row's own key.
   If the key has no choices, the field keeps the control it would have without
@@ -363,7 +376,10 @@ Keep the blocks sheet first in the index; `fields` is an additional sheet, like
 - `help` is shown under the field and announced as the control's description.
 - `placeholder` is shown in an empty text box, or in a dropdown with no selection
   instead of "Please Select". Radio buttons have no placeholder.
-- `default` is shown under the field as `Default: …` for reference. When an
+- `token` is the variant token a `boolean` switch adds or removes. It is matched
+  like block names; a token containing `,` or `)` is ignored.
+- `default` is shown under the field as `Default: …` for reference (it never
+  turns a switch on). When an
   optional row is added, a nonempty default is inserted into its writable text
   fields as plain text. Existing rows are never rewritten by defaults.
 - `optional` makes the field's whole row optional in non-repeating blocks.
@@ -404,6 +420,16 @@ both `all` and the block counts as naming the block. Each row overrides only the
 columns it fills in: blank or invalid cells inherit the earlier valid value, so
 an unsupported `type` or rule value never replaces a valid one. A blank cell
 cannot clear an inherited value.
+
+**On/off switches.** A switch toggles one variant token; it is not a stored
+true/false value. A switch appears after the variant controls, even without a
+Fields template. On adds its token to the header (`Hero (dark, bleed)`); off
+removes only that token. Content rows are never changed. A row may qualify itself
+with its own token (`variant` = `bleed`, `token` = `bleed`): switches are resolved
+as if their own token were present, so they stay available when off, while other
+`variant` tokens must already be on the block. If a label's rows name more than
+one token, that label gets no switch. Switches
+may share tokens with variant groups; both controls show the same header state.
 
 **Validation.** Rules apply to editable text fields (a link's text, not its URL)
 and, for a list, to each item's text; option-backed fields are checked as text.
@@ -515,11 +541,12 @@ combination, add `variant:` rows to the library index's `options` sheet:
 
 Changing a group rewrites the header as `Name (token, token)`, or `Name` when no
 tokens remain. Only that group's tokens change; new ones take the place of the
-first removed one. Tokens outside every group are kept and listed as read-only
-text. If a `one` group already has several tokens, the dropdown shows them all
+first removed one. Tokens outside every group and switch are kept and listed as
+read-only text. If a `one` group already has several tokens, the dropdown shows them all
 until the author picks one or **None**. On a `div` block a multi-word token is
 written as one hyphenated class, as EDS renders it. Without groups, the sidebar
-keeps the single **Variant** dropdown.
+keeps the single **Variant** dropdown. It ignores switch tokens that no option
+contains and keeps them when another option or **No variant** is chosen.
 
 **Closest example.** When no library example has the block's exact tokens (in
 any order), fields come from the example of the same block whose tokens are all
@@ -584,7 +611,7 @@ to another block updates the sidebar, and moving outside all blocks clears it.
 | --- | --- |
 | Edit text or links | Change the field and move focus away to apply it. Simple links expose their text and destination. Rich text fields are the exception: select **Save changes** (see [Rich text](#rich-text)). |
 | Change a configured value | Select an option from its dropdown or radio buttons. |
-| Change the variant | Use the variant group controls (or **Variant** when no groups are configured) to update the block's variant tokens (`Name (token, token)`). Tokens not in any group are kept. |
+| Change the variant | Use the variant group controls, on/off switches, or **Variant** when no groups are configured to update the block's variant tokens (`Name (token, token)`). Groups and switches keep other tokens. |
 | Replace the block | Click the block name to open the canvas's existing **Blocks** library and choose a replacement template. |
 | Edit repeating items | Expand an item to show its fields. Use **Add item** or its delete button to change the item count. |
 | Reorder repeating items | Drag an item by its header, or focus the item and press **Alt+ArrowUp** / **Alt+ArrowDown**. |

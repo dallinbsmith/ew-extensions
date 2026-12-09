@@ -202,10 +202,30 @@ function modelRichSettings(definition) {
 // UE `classes` fields write block variant tokens to the block header instead of content.
 const isClassesField = (definition) => /^classes(?:_|$)/.test(definition?.name ?? '');
 const CLASSES_KEYS = new Set(['component', 'name', 'label', 'description', 'options']);
+const SWITCH_KEYS = new Set(['component', 'name', 'label', 'description', 'valueType']);
+
+// A `classes_<token>` boolean adds or removes `<token>`, as in EDS: the name without the group prefix.
+function classesSwitch(definition) {
+  const token = definition.name.match(/^classes_(.+)$/)?.[1];
+  if (!token) return { error: 'A boolean classes field needs a name like classes_<option>.' };
+  const unsupported = Object.keys(definition).filter((key) => !SWITCH_KEYS.has(key));
+  if (unsupported.length) return { error: `Unsupported model settings for classes: ${unsupported.join(', ')}.` };
+  if (definition.valueType !== undefined && definition.valueType !== 'boolean') {
+    return { error: 'A boolean classes field\'s valueType must be boolean.' };
+  }
+  const { description = '' } = definition;
+  if (typeof description !== 'string') return { error: 'Model description and placeholder must be text.' };
+  return {
+    toggle: {
+      label: definition.label.trim(), type: 'boolean', token: token.toLowerCase(), help: description.trim(),
+    },
+  };
+}
 
 function classesGroup(definition) {
+  if (definition.component === 'boolean') return classesSwitch(definition);
   if (!['select', 'multiselect'].includes(definition.component)) {
-    return { error: 'Model classes fields need a select or multiselect component.' };
+    return { error: 'Model classes fields need a select, multiselect or boolean component.' };
   }
   const unsupported = Object.keys(definition).filter((key) => !CLASSES_KEYS.has(key));
   if (unsupported.length) return { error: `Unsupported model settings for classes: ${unsupported.join(', ')}.` };
@@ -220,17 +240,19 @@ function classesGroup(definition) {
   return group ? { group } : { error: 'Model classes options need at least one value.' };
 }
 
+const modelClasses = (model) => (model?.fields ?? []).filter((definition) => (
+  isClassesField(definition) && typeof definition.label === 'string' && definition.label.trim()))
+  .map(classesGroup);
+
 /** Variant groups from valid `classes` fields; invalid ones are reported as fields by resolveModelFields. */
-export function modelVariantGroups(model) {
-  return (model?.fields ?? []).filter((definition) => (
-    isClassesField(definition) && typeof definition.label === 'string' && definition.label.trim()))
-    .map((definition) => classesGroup(definition).group).filter(Boolean);
-}
+export const modelVariantGroups = (model) => modelClasses(model).map(({ group }) => group).filter(Boolean);
+
+/** Switches from valid boolean `classes_<token>` fields, in the shape of the sheet's boolean fields. */
+export const modelTokenFields = (model) => modelClasses(model).map(({ toggle }) => toggle).filter(Boolean);
 const CHOICE_COMPONENTS = new Set(['select', 'radio-group']);
 const DEFAULT_TYPES = new Set(['string', 'number', 'boolean']);
 const MODEL_FIELD_NAME = /^[a-zA-Z][a-zA-Z0-9-]*(?:_[a-zA-Z0-9-]+)?$/;
 
-// Maps UE description/placeholder and ew.default onto the field-settings shape the form renders.
 // UE `validation` keys: lengths for text, numberMin/numberMax for the number component.
 function modelValidation(definition) {
   const { required, validation = {} } = definition;
@@ -269,6 +291,7 @@ function modelValidation(definition) {
   };
 }
 
+// Maps UE description/placeholder and ew.default onto the field-settings shape the form renders.
 function modelFieldSchema(definition) {
   const { description = '', placeholder = '' } = definition;
   const value = definition.ew?.default;

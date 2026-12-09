@@ -2,11 +2,11 @@ import { normalizeBlockName } from './fields.js';
 
 // required/min/max/severity are validation rules; they stay absent until a valid cell sets them.
 const SETTINGS = [
-  'type', 'help', 'placeholder', 'default', 'options', 'optional', 'required', 'min', 'max', 'severity', 'marks', 'styles',
+  'type', 'help', 'placeholder', 'default', 'options', 'token', 'optional', 'required', 'min', 'max', 'severity', 'marks', 'styles',
 ];
 // `select` and `radio` only choose how a field with an option list is shown.
 // `number` only switches validation to numeric syntax and range; it does not change the control.
-const TYPES = new Set(['text', 'textarea', 'select', 'radio', 'number', 'richtext']);
+const TYPES = new Set(['text', 'textarea', 'select', 'radio', 'boolean', 'number', 'richtext']);
 const SCALARS = new Set(['string', 'number', 'boolean']);
 const FLAGS = new Map([
   ...['true', 'yes', 'y', '1', 'x'].map((value) => [value, true]),
@@ -24,6 +24,10 @@ function parseDecimal(text) {
 export const splitTokens = (text) => (typeof text === 'string'
   ? text.split(',').map((token) => token.trim()).filter(Boolean) : []);
 
+// A comma or closing parenthesis cannot round-trip through `Name (a, b)`.
+const writable = (token) => !token.includes(',') && !token.includes(')');
+const usableToken = (token) => !!normalizeBlockName(token) && writable(token);
+
 // toString() writes very small or large numbers with an exponent, which DECIMAL would later reject.
 const readNumber = (value) => {
   const normalized = parseDecimal(value)?.toString() ?? '';
@@ -34,6 +38,7 @@ const readNumber = (value) => {
 const readList = (value) => (value.trim() ? [...new Set(splitTokens(value.toLowerCase()))] : '');
 const READERS = {
   type: (value) => (TYPES.has(value.toLowerCase()) ? value.toLowerCase() : ''),
+  token: (value) => (usableToken(value) ? value : ''),
   optional: (value) => FLAGS.get(value.toLowerCase()) ?? '',
   required: (value) => FLAGS.get(value.toLowerCase()) ?? '',
   min: readNumber,
@@ -102,25 +107,21 @@ function toRule(row, index, name, variants) {
   if (!label || (!named && !blocks.includes('all'))) return null;
   const variant = cells.get('variant');
   const required = tokens(variant);
-  if (required.length ? !required.every((token) => variants.includes(token)) : variant) return null;
-  return { cells, index, label, rank: required.length ? [2, required.length, named] : [named, 0, 0] };
+  if (required.length ? variants && !required.every((token) => variants.includes(token)) : variant) return null;
+  return {
+    cells, index, label, required, rank: required.length ? [2, required.length, named] : [named, 0, 0],
+  };
 }
 
 const compareRules = (a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.rank[2] - b.rank[2]
   || a.index - b.index;
 
-// Later matching rules override only their non-empty, valid columns;
-// an explicit false `optional` clears an inherited true.
-export function resolveFieldSchema(rows, name, variant) {
+function mergeRules(rules) {
   const schema = new Map();
-  const block = normalizeBlockName(name);
-  if (!Array.isArray(rows) || !block) return schema;
-  const variants = tokens(variant);
-  const rules = rows.flatMap((row, index) => toRule(row, index, block, variants) ?? []).sort(compareRules);
   for (const { cells, label } of rules) {
     const key = labelKey(label);
     const entry = schema.get(key) ?? schema.set(key, {
-      label, type: '', help: '', placeholder: '', default: '', options: '',
+      label, type: '', help: '', placeholder: '', default: '', options: '', token: '',
     }).get(key);
     for (const setting of SETTINGS) {
       const value = (READERS[setting] ?? String)(cells.get(setting) ?? '');
@@ -128,6 +129,41 @@ export function resolveFieldSchema(rows, name, variant) {
     }
   }
   return schema;
+}
+
+// Later matching rules override only their non-empty, valid columns;
+// an explicit false `optional` clears an inherited true.
+export function resolveFieldSchema(rows, name, variant) {
+  const block = normalizeBlockName(name);
+  if (!block) return new Map();
+  const variants = tokens(variant);
+  return mergeRules(rows.flatMap((row, index) => toRule(row, index, block, variants) ?? []).sort(compareRules));
+}
+
+// A small reduce instead of Map.groupBy (ES2024), which needs Safari 17.4+.
+export const groupBy = (items, keyOf) => items.reduce((groups, item) => {
+  const key = keyOf(item);
+  groups.set(key, [...(groups.get(key) ?? []), item]);
+  return groups;
+}, new Map());
+
+/**
+ * Each label resolves with its own token added, so a switch stays available when off.
+ * A label whose rows name more than one token is ambiguous and gets no switch.
+ */
+export function getTokenFields(rows, name, variant) {
+  const block = normalizeBlockName(name);
+  if (!block) return [];
+  const rules = rows.flatMap((row, index) => toRule(row, index, block) ?? []).sort(compareRules);
+  const present = tokens(variant);
+  return [...groupBy(rules, (rule) => labelKey(rule.label))].flatMap(([key, labelRules]) => {
+    const named = new Set(labelRules.map(({ cells }) => cells.get('token')).filter(usableToken).map(normalizeBlockName));
+    if (named.size !== 1) return [];
+    const [token] = named;
+    const applicable = labelRules.filter(({ required }) => required.every((t) => t === token || present.includes(t)));
+    const entry = mergeRules(applicable).get(key);
+    return entry?.type === 'boolean' && normalizeBlockName(entry.token) === token ? [{ entry, first: applicable[0] }] : [];
+  }).sort((a, b) => compareRules(a.first, b.first)).map(({ entry }) => entry);
 }
 
 // `variant: <group>` keys reserve the namespace; anything else is a regular option list.
@@ -154,11 +190,12 @@ export function variantGroup(name, type, list) {
     if (key && !choices.has(key)) choices.set(key, choice);
   }
   if (!choices.size) return null;
-  // A comma or closing parenthesis cannot round-trip through `Name (a, b)`.
-  const writable = ({ value }) => !value.includes(',') && !value.includes(')');
   const all = [...choices.values()];
   return {
-    name, type, options: all.filter(writable), unusable: all.filter((choice) => !writable(choice)),
+    name,
+    type,
+    options: all.filter(({ value }) => writable(value)),
+    unusable: all.filter(({ value }) => !writable(value)),
   };
 }
 

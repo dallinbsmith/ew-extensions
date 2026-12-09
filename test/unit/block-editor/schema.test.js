@@ -1,11 +1,11 @@
 import { expect } from '@esm-bundle/chai';
 import {
   resolveFieldSchema, splitTokens, tokenKeys, hasToken, sameTokens, replaceTokens, isVariantGroupRow, getVariantGroups,
-  validateValue,
+  validateValue, getTokenFields,
 } from '../../../tools/block-editor/schema.js';
 
 const settings = (overrides = {}) => ({
-  label: 'Title', type: '', help: '', placeholder: '', default: '', options: '', ...overrides,
+  label: 'Title', type: '', help: '', placeholder: '', default: '', options: '', token: '', ...overrides,
 });
 const help = (rows, name = 'Hero', variant = '') => resolveFieldSchema(rows, name, variant).get('title')?.help;
 
@@ -34,7 +34,7 @@ describe('block editor field settings', () => {
   it('keeps only supported types and never lets an unsupported type reset a valid one', () => {
     expect(resolveFieldSchema([
       { block: 'all', field: 'Title', type: 'textarea' },
-      { block: 'Hero', field: 'Title', type: 'boolean', help: 'Still applies' },
+      { block: 'Hero', field: 'Title', type: 'bool', help: 'Still applies' },
     ], 'Hero', '').get('title')).to.deep.equal(settings({ type: 'textarea', help: 'Still applies' }));
     expect(resolveFieldSchema([{ block: 'Hero', field: 'Title', type: 'date' }], 'Hero', '').get('title').type)
       .to.equal('');
@@ -82,6 +82,54 @@ describe('block editor field settings', () => {
     ], 'Hero', '').get('title')).to.deep.equal(settings({ type: 'radio', options: 'Shirt  Size' }));
     expect(resolveFieldSchema([{ block: 'Hero', field: 'Title', type: 'Select' }], 'Hero', '').get('title').type)
       .to.equal('select');
+  });
+});
+
+describe('block editor switch fields', () => {
+  const bindings = (rows, variant = '', name = 'Hero') => getTokenFields(rows, name, variant)
+    .map(({ label, token }) => [label, token]);
+
+  it('reads boolean types and usable tokens, never letting an unusable token erase a valid one', () => {
+    expect(resolveFieldSchema([
+      { block: 'all', field: 'Title', type: 'Boolean', token: ' Full Bleed ' },
+      ...['a,b', 'a)b', ' - ', '', { token: 'x' }].map((token) => ({ block: 'Hero', field: 'Title', token })),
+    ], 'Hero', '').get('title')).to.deep.equal(settings({ type: 'boolean', token: 'Full Bleed' }));
+    expect(bindings([
+      { block: 'Hero', field: 'No token', type: 'boolean' },
+      { block: 'Hero', field: 'Comma', type: 'boolean', token: 'a,b' },
+      { block: 'Hero', field: 'Text', type: 'text', token: 'text' },
+      { block: 'Cards', field: 'Cards only', type: 'boolean', token: 'cards' },
+      { block: 'all', field: 'Glow', type: 'boolean', token: 'glow', help: 'Shown' },
+      { block: 'Hero', field: 'Bleed', type: 'boolean', token: 'bleed' },
+      { block: 'Hero', field: 'Full bleed', type: 'boolean', token: 'BLEED' },
+    ])).to.deep.equal([['Glow', 'glow'], ['Bleed', 'bleed'], ['Full bleed', 'BLEED']]);
+  });
+
+  it('resolves a switch with its own token added, keeping real prerequisites and content settings strict', () => {
+    const rows = [
+      { block: 'Hero', variant: 'bleed', field: 'Bleed', type: 'boolean', token: 'bleed' },
+      { block: 'Hero', variant: 'dark', field: 'Bleed', help: 'Dark help' },
+      { block: 'Hero', variant: 'dark', field: 'Edge', type: 'boolean', token: 'edge' },
+      { block: 'Hero', field: 'Split' },
+      { block: 'Hero', field: 'Split', type: 'boolean' },
+      { block: 'Hero', variant: 'split', field: 'Split', token: 'split' },
+    ];
+    expect(bindings(rows)).to.deep.equal([['Split', 'split'], ['Bleed', 'bleed']]);
+    expect(bindings(rows, 'Bleed, split')).to.deep.equal([['Split', 'split'], ['Bleed', 'bleed']]);
+    expect(getTokenFields(rows, 'Hero', 'dark').map(({ label, help: note }) => [label, note]))
+      .to.deep.equal([['Split', ''], ['Bleed', 'Dark help'], ['Edge', '']]);
+    expect([...resolveFieldSchema(rows, 'Hero', '').keys()]).to.deep.equal(['split']);
+  });
+
+  it('gives no switch to a label whose rows name more than one token', () => {
+    const rows = [
+      { block: 'Hero', field: 'Bleed', type: 'boolean', token: 'first' },
+      { block: 'Hero', field: 'Bleed', token: 'second' },
+      { block: 'all', field: 'Glow', type: 'boolean', token: 'glow' },
+      { block: 'Hero', variant: 'dark', field: 'Glow', help: 'Dark glow' },
+    ];
+    expect(bindings(rows, '')).to.deep.equal([['Glow', 'glow']]);
+    expect(bindings(rows, 'dark')).to.deep.equal([['Glow', 'glow']]);
   });
 });
 

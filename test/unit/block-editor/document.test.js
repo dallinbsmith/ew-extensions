@@ -1,8 +1,9 @@
 import { expect } from '@esm-bundle/chai';
 import {
-  createDocumentActions, describeBlock, MAX_IMAGE_BYTES, modelVariantGroups, resolveModelFields,
+  createDocumentActions, describeBlock, MAX_IMAGE_BYTES, modelTokenFields, modelVariantGroups, resolveModelFields,
 } from '../../../tools/block-editor/document.js';
 import { EditorSession } from '../../../tools/block-editor/fields.js';
+import { getTokenFields, hasToken, replaceTokens } from '../../../tools/block-editor/schema.js';
 import { configureLibrary, loadBlockLibrary, resetBlockLibraryCache } from '../../../tools/block-editor/library.js';
 
 describe('block editor live HTML replacement adapter', () => {
@@ -279,6 +280,41 @@ describe('block editor live HTML replacement adapter', () => {
       ['X', 'Unsupported model settings for classes: ew.'],
       ['Y', 'Model options must be a non-empty list of { name, value } text pairs.'],
       ['Classic', ''],
+    ]);
+  });
+
+  it('turns boolean classes_<token> fields into switches and reports invalid ones as fields', () => {
+    select();
+    const model = {
+      id: 'cards',
+      ew: { version: 1 },
+      fields: [
+        {
+          component: 'boolean', name: 'classes_Full-Bleed', label: ' Full bleed ', valueType: 'boolean', description: ' Edge ',
+        },
+        { component: 'boolean', name: 'classes_glow', label: 'Glow' },
+        { component: 'boolean', name: 'classes', label: 'No token' },
+        { component: 'boolean', name: 'classes_x', label: 'X', valueType: 'string' },
+        { component: 'boolean', name: 'classes_y', label: 'Y', options: [] },
+        { component: 'boolean', name: 'classes_z', label: 'Z', description: 1 },
+        { component: 'text', name: 'classes_w', label: 'W' },
+      ],
+    };
+    expect(modelTokenFields(model)).to.deep.equal([
+      {
+        label: 'Full bleed', type: 'boolean', token: 'full-bleed', help: 'Edge',
+      },
+      {
+        label: 'Glow', type: 'boolean', token: 'glow', help: '',
+      },
+    ]);
+    expect(modelVariantGroups(model)).to.deep.equal([]);
+    expect(resolveModelFields(latest(), model).map(({ label, error }) => [label, error])).to.deep.equal([
+      ['No token', 'A boolean classes field needs a name like classes_<option>.'],
+      ['X', 'A boolean classes field\'s valueType must be boolean.'],
+      ['Y', 'Unsupported model settings for classes: options.'],
+      ['Z', 'Model description and placeholder must be text.'],
+      ['W', 'Model classes fields need a select, multiselect or boolean component.'],
     ]);
   });
 
@@ -1143,6 +1179,19 @@ describe('block editor live HTML replacement adapter', () => {
       await setVariant('');
       expect(block().className).to.equal('cards');
       expect(rows()).to.deep.equal(body);
+    });
+
+    it('reads a multi-word switch back on after the div write and turns it off again', async () => {
+      select();
+      const fields = [{ block: 'cards', field: 'Full bleed', type: 'boolean', token: 'Full Bleed' }];
+      const toggle = (on) => {
+        const [{ token }] = getTokenFields(fields, 'cards', latest().blocks[0].variant);
+        return setVariant(replaceTokens(latest().blocks[0].variant, [token], on ? [token] : []));
+      };
+      await toggle(true);
+      expect(hasToken(latest().blocks[0].variant, 'Full Bleed')).to.equal(true);
+      await toggle(false);
+      expect(parsed().querySelector('main > div > div[class]').className).to.equal('cards compact');
     });
   });
 });
