@@ -705,6 +705,19 @@ describe('block editor sidebar workflow', () => {
     await flush();
     expect(calls[0][1].changes[0]).to.include({ type: 'changeList', from: null, value: 'light' });
   });
+  it('opens the only item of a newly selected block but not one of several', () => {
+    const select = (index, rows) => {
+      const next = structuredClone(snapshot(2 + index));
+      const target = { ...blockTarget, index: 20 + index };
+      next.blocks = [{ ...next.blocks[0], target, rows: Array.from({ length: rows }, () => next.blocks[0].rows[0]) }];
+      next.selectedBlock = target;
+      sdk.callback(next);
+    };
+    select(1, 2);
+    expect([...element._expandedItems]).to.deep.equal([]);
+    select(2, 1);
+    expect([...element._expandedItems]).to.deep.equal([0]);
+  });
   it('expands rows without attempting canvas navigation', () => {
     element._isMulti = true;
     element._scrollToItem(0);
@@ -1379,6 +1392,13 @@ describe('block editor sidebar workflow', () => {
         expect(titles()).to.deep.equal(['First edited', 'Second edited']);
         expect(element._fields.filter((entry) => entry.label === 'Card title').map((entry) => entry.value))
           .to.deep.equal(['First edited', 'Second edited']);
+      });
+
+      it('opens the only item of a newly selected model block', async () => {
+        html = `<main><div><div class="cards">${row('Only')}</div></div></main>`;
+        await selectCards();
+        expect([element._isMulti, [...element._expandedItems]]).to.deep.equal([true, [0]]);
+        expect(element._fields.map(({ itemIndex }) => itemIndex)).to.deep.equal([0, 0, 0]);
       });
 
       it('keeps existing items editable without an insertion template and refreshes multi configuration', async () => {

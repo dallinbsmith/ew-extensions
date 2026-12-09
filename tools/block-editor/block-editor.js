@@ -649,7 +649,8 @@ export class EwBlockProperties extends LitElement {
     if (this._name !== prevName || this._variant !== prevVariant
       || documentChanged || !sameTarget(block?.target, previous?.target)) {
       this._fieldsGenerationRequested = false;
-      this._expandedItems = new Set();
+      // A lone item (e.g. one row of touts) opens so its fields show without an extra click.
+      this._expandedItems = new Set(block?.rows.length === 1 ? [0] : []);
       // Rich text drafts and editors are per target; they do not follow the author to another block.
       this._richTarget += 1;
       this._session.drafts.forEach((draft, key) => {
