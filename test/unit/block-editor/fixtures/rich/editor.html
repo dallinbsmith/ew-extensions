@@ -1,0 +1,17 @@
+<!doctype html>
+<html>
+<head>
+<script type="importmap">
+{ "imports": { "da-lit": "https://da.live/deps/lit/dist/index.js" } }
+</script>
+<script>
+  window.ready = new Promise((resolve, reject) => {
+    window.bootDone = resolve;
+    window.addEventListener('error', (event) => reject(event.error ?? new Error(event.message)));
+    window.bootFailed = () => reject(new Error('editor fixture modules failed to load'));
+  });
+</script>
+<script type="module" src="./editor.js" onerror="bootFailed()"></script>
+</head>
+<body></body>
+</html>
