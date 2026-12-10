@@ -318,6 +318,45 @@ describe('block editor live HTML replacement adapter', () => {
     ]);
   });
 
+  it('attaches valid conditions and reports invalid ones, including loops, on the field', () => {
+    select();
+    const text = (name, selector, condition) => ({
+      component: 'text', name, label: name, ew: { selector }, ...(condition === undefined ? {} : { condition }),
+    });
+    const model = {
+      id: 'cards',
+      ew: { version: 1 },
+      fields: [
+        text('a', 'a', { '==': [{ var: 'b' }, 'x'] }),
+        text('b', 'a[href]', true),
+        { component: 'select', name: 'classes', label: 'Theme', options: [{ name: 'Dark', value: 'dark' }] },
+        text('c', 'h2', { '!!': { var: 'classes' } }),
+        text('d', 'h2', { '>': [{ var: 'b' }, 1] }),
+        text('e', 'h2', { var: ['b', 'fallback'] }),
+        text('f', 'h2', { '!!': { var: 'f' } }),
+        text('g', 'h2', { '!!': { var: 'h' } }),
+        text('h', 'h2', { '!!': { var: 'g' } }),
+        text('i', 'h2', 'b'),
+        text('j', 'h2', { '!!': { var: 'missing' } }),
+        text('k', 'h2', { '!!': [{ var: 'g' }, { a: 1, b: 2 }] }),
+      ],
+    };
+    const fields = resolveModelFields(latest(), model);
+    expect(fields.slice(0, 2).map(({ name, condition }) => [name, condition]))
+      .to.deep.equal([['a', { '==': [{ var: 'b' }, 'x'] }], ['b', true]]);
+    expect(fields.slice(2).map(({ error }) => error)).to.deep.equal([
+      'A condition var must name another content field in this model: classes',
+      'Unsupported condition operator: >. Supported: var, ==, ===, !=, !==, !, !!, and, or, in.',
+      'A condition var must name one field, with no default.',
+      'A condition var must name another content field in this model: f',
+      'Model conditions cannot depend on each other in a loop.',
+      'Model conditions cannot depend on each other in a loop.',
+      'Model condition must be a JsonLogic rule or true/false.',
+      'A condition var must name another content field in this model: missing',
+      'Unsupported condition operator: a, b. Supported: var, ==, ===, !=, !==, !, !!, and, or, in.',
+    ]);
+  });
+
   it('maps select and radio-group options and rejects malformed or misplaced options', () => {
     select();
     const field = (name, extra) => ({

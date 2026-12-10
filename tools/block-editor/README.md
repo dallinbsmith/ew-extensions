@@ -113,6 +113,19 @@ sheet below; in model mode the sheet is not used. Other field settings are not
 supported yet: a field that uses one is shown read-only and names the
 unsupported setting, rather than ignoring it.
 
+`condition` shows a field only while a [JsonLogic](https://jsonlogic.com) rule
+is true, as in Universal Editor, and replaces the sheet's `show-when`:
+`{"condition": {"==": [{"var": "plan"}, "team"]}}`. Supported operators are
+`var`, `==`, `===`, `!=`, `!==`, `!`, `!!`, `and`, `or` and `in`, with
+json-logic-js's meaning. `var` names another content field of the model (not a
+`classes` field, and without a default). Its value is the field's current text,
+trimmed, including unsaved typing. In a repeating block, `var` reads the field
+in the same item (Universal Editor does not support conditions there). A hidden
+field reads as empty, so its dependents usually hide too. Conditions may not
+depend on each other in a loop. A field with an unsupported operator or an
+unknown name is shown read-only with the reason. Hidden fields are not
+validated, and their content stays on the page.
+
 A `richtext` field edits a whole cell with the editor described under
 [Rich text](#rich-text), so its `ew.selector` must select a cell, such as
 `:scope > div:nth-child(2) > div` (in multi-item blocks, `:scope > div`).
@@ -396,6 +409,26 @@ Keep the blocks sheet first in the index; `fields` is an additional sheet, like
   value is not a plain decimal. If `min` ends up above `max`, both are ignored.
 - `severity` is optional: `error` (the default) or `warning`. It has no effect on
   its own.
+- `show-when` is optional. It shows the field only while another field of the
+  same block (or the same repeating item) has a given value:
+  - `Type is set`: the controlling field is not empty (`0` and `false` count as set).
+  - `Type = custom`: it equals the value. Everything after the first `=` is one
+    value, so `Type = a|b` matches the text `a|b`, and `Type = a or b` is one value.
+  - `Size in s|m|l`: it equals one of the values.
+
+  Names and values ignore case and extra spaces, like `field` labels. The
+  controlling field must be a text field (text box, dropdown, radio buttons or a
+  link's text); a rule can hide any field, including an image or list. For an
+  option list, compare the stored option **value**, not its label. Visibility
+  updates as you type or choose; text is still saved when focus leaves. If the
+  controlling field is hidden, so is the field. Hiding never edits, clears or
+  saves a value, and a hidden field is not validated. If the focused field is
+  hidden, focus moves to the block name button.
+
+  A rule fails open (the field stays visible) when it is malformed or unsupported
+  (`!=`, `==`, `>`, `is not set`, `Type =`, `Type in a||b`), names an unknown,
+  ignored or duplicated label, could mean more than one field (`Sign in link in
+  a|b` with both `Sign` and `Sign in link` fields), or is part of a cycle.
 
 Column names are case-insensitive. Sheet values are always shown as plain text.
 

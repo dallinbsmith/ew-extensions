@@ -1,7 +1,7 @@
 import { expect } from '@esm-bundle/chai';
 import {
   resolveFieldSchema, splitTokens, tokenKeys, hasToken, sameTokens, replaceTokens, isVariantGroupRow, getVariantGroups,
-  validateValue, getTokenFields,
+  validateValue, getTokenFields, parseShowWhen, projectShowWhen, evaluateCondition, projectModelConditions,
 } from '../../../tools/block-editor/schema.js';
 
 const settings = (overrides = {}) => ({
@@ -82,6 +82,110 @@ describe('block editor field settings', () => {
     ], 'Hero', '').get('title')).to.deep.equal(settings({ type: 'radio', options: 'Shirt  Size' }));
     expect(resolveFieldSchema([{ block: 'Hero', field: 'Title', type: 'Select' }], 'Hero', '').get('title').type)
       .to.equal('select');
+  });
+});
+
+describe('block editor show-when', () => {
+  it('reads show-when as trimmed raw text, present only when a cell sets it', () => {
+    const rule = (rows) => resolveFieldSchema(rows, 'Hero', '').get('title')['show-when'];
+    expect(rule([{ block: 'Hero', field: 'Title', ' Show-When ': '  Type   =  x ' }])).to.equal('Type   =  x');
+    expect(rule([{ block: 'all', field: 'Title', 'show-when': 'Type != x' }, { block: 'Hero', field: 'Title' }]))
+      .to.equal('Type != x');
+    expect(Object.hasOwn(resolveFieldSchema([{ block: 'Hero', field: 'Title', 'show-when': ' ' }], 'Hero', '')
+      .get('title'), 'show-when')).to.equal(false);
+  });
+
+  it('parses every reading of the three forms, normalized like labels', () => {
+    const among = (field, ...values) => ({ field, op: 'in', values });
+    [
+      [' Call  To Action IS SET ', [{ field: 'call to action', op: 'set' }]],
+      ['Type=Big  One', [among('type', 'big one')]],
+      ['TYPE IN a | Big  B |c', [among('type', 'a', 'big b', 'c')]],
+      ['Type = a|b in c=d', [among('type', 'a|b in c=d')]],
+      ['Status in open|is set', [among('status', 'open', 'is set')]],
+      ['Param in a=1|b=2', [among('param in a', '1|b=2'), among('param', 'a=1', 'b=2')]],
+      ['Sign in in a|b', [among('sign', 'in a', 'b'), among('sign in', 'a', 'b')]],
+    ].forEach(([text, readings]) => expect(parseShowWhen(text), text).to.deep.equal(readings));
+    [undefined, 42, '', 'Type', 'is set', '= x', 'Type =', 'Type in a||b', 'Type in a|', 'a|b = c', 'a|b is set',
+      'Type == x', 'Type != x', 'Count <= 3', 'Count >= 3', 'Type ~= x', 'Type = a!=b']
+      .forEach((text) => expect(parseShowWhen(text), text).to.deep.equal([]));
+  });
+
+  const text = (label, value = '', rule = undefined, extra = {}) => ({
+    key: label, label, type: 'text', target: {}, value, ...(rule && { schema: { 'show-when': rule } }), ...extra,
+  });
+  const hidden = (fields) => projectShowWhen(fields, (field) => field.value).fields
+    .filter((field) => field.hidden).map((field) => field.label);
+
+  it('hides a field until its controller matches, cascading and per repeating item', () => {
+    const fields = [text('Type', 'x'), text('Details', '', 'type = Y'), text('More', '', 'Details is set')];
+    const result = projectShowWhen(fields, (field) => field.value);
+    expect(result.fields.map((field) => field.hidden ?? false)).to.deep.equal([false, true, true]);
+    expect([result.fields[0], [...result.controllers], result.configured]).to.deep.equal([fields[0], ['Type', 'Details'], true]);
+    expect(hidden([text('Type', ' Y  '), text('Details', 'kept', 'Type in x|y'), text('More', '', 'Details is set')]))
+      .to.deep.equal([]);
+    expect(hidden([text('Type', 'y', null, { itemIndex: 0 }), text('Details', '', 'Type = y', { itemIndex: 0 }),
+      text('Type', 'n', null, { itemIndex: 1 }), text('Details', '', 'Type = y', { itemIndex: 1 })]))
+      .to.deep.equal(['Details']);
+    const plain = [text('Type')];
+    expect(projectShowWhen(plain, () => '')).to.deep.equal({ fields: plain, controllers: new Set(), configured: false });
+  });
+
+  it('fails open for unknown, duplicate, non-text, unusable, ambiguous, self and cyclic controllers', () => {
+    [
+      [text('Ghost', 'y'), text('Details', '', 'Type = y')],
+      [text('Type'), text('Type'), text('Details', '', 'Type = y')],
+      [text('Type', '', null, { type: 'list' }), text('Details', '', 'Type is set')],
+      [text('Type', '', null, { target: null }), text('Details', '', 'Type is set')],
+      [text('Type', '', null, { error: 'Broken' }), text('Details', '', 'Type is set')],
+      [text('Sign'), text('Sign in link'), text('Details', '', 'Sign in link in a|b')],
+      [text('Details', '', 'Details is set')],
+      [text('A', '', 'B is set'), text('B', '', 'A is set')],
+    ].forEach((fields) => expect(hidden(fields), fields.map(({ label }) => label).join()).to.deep.equal([]));
+    expect(hidden([text('A', '', 'B is set'), text('B', '', 'A is set'), text('C', '', 'A = y')])).to.deep.equal(['C']);
+  });
+});
+
+describe('block editor model conditions', () => {
+  const read = (values) => (name) => values[name] ?? '';
+
+  it('evaluates the supported JsonLogic operators as json-logic-js does', () => {
+    const values = read({ plan: 'team', count: '2', empty: '' });
+    expect([
+      { '==': [{ var: 'plan' }, 'team'] },
+      { '==': [{ var: 'count' }, 2] },
+      { '===': [{ var: 'count' }, 2] },
+      { '!=': [{ var: 'plan' }, 'solo'] },
+      { '!==': [{ var: 'count' }, '2'] },
+      { '!': { var: 'empty' } },
+      { '!!': [{ var: 'plan' }] },
+      { in: [{ var: 'plan' }, ['solo', 'team']] },
+      { in: ['ea', { var: 'plan' }] },
+      { and: [{ var: 'plan' }, { var: 'empty' }, 'never'] },
+      { or: [{ var: 'empty' }, { var: 'count' }] },
+      { '!!': [[]] },
+    ].map((rule) => evaluateCondition(rule, values))).to.deep.equal([
+      true, true, false, true, false, true, true, true, true, '', '2', false,
+    ]);
+  });
+
+  it('reads vars within the same item, hides dependents of hidden fields and lists controllers', () => {
+    const field = (name, value, condition, itemIndex) => ({
+      key: `${name}-${itemIndex}`, name, value, condition, itemIndex,
+    });
+    const fields = [
+      field('plan', 'team', undefined, 0), field('seats', '', { '==': [{ var: 'plan' }, 'team'] }, 0),
+      field('note', '', { '!!': { var: 'seats' } }, 0), field('always', '', { '!': { var: 'seats' } }, 0),
+      field('plan', 'solo', undefined, 1), field('seats', '5', { '==': [{ var: 'plan' }, 'team'] }, 1),
+      field('note', '', { '!!': { var: 'seats' } }, 1), field('always', '', { '!': { var: 'seats' } }, 1),
+      field('off', '', false, 1),
+    ];
+    const result = projectModelConditions(fields, ({ value }) => ` ${value} `);
+    expect(result.fields.filter(({ hidden }) => hidden).map(({ key }) => key))
+      .to.deep.equal(['note-0', 'seats-1', 'note-1', 'off-1']);
+    expect([...result.controllers].sort()).to.deep.equal(['plan-0', 'plan-1', 'seats-0', 'seats-1']);
+    const plain = [field('plan', 'x')];
+    expect(projectModelConditions(plain, () => '')).to.deep.equal({ fields: plain, controllers: new Set(), configured: false });
   });
 });
 

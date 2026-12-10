@@ -1,7 +1,7 @@
 import { normalizeBlockName } from './fields.js';
 import { getBlockTableHtml } from './library.js';
 import { inspectRichHtml } from './rich-html.js';
-import { splitTokens, variantGroup } from './schema.js';
+import { CONDITION_OPERATORS, splitTokens, variantGroup } from './schema.js';
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
@@ -174,6 +174,7 @@ function fieldElement(table, target) {
 // any other key keeps the field read-only rather than silently ignoring it.
 export const MODEL_FIELD_KEYS = new Set([
   'component', 'name', 'label', 'valueType', 'description', 'placeholder', 'options', 'required', 'validation', 'ew',
+  'condition',
 ]);
 export const MODEL_FIELD_EW_KEYS = new Set([
   'selector', 'default', 'options', 'optional', 'template', 'severity', 'marks', 'styles',
@@ -470,6 +471,50 @@ function planOptional(root, { definitions, index, itemIndex, present }) {
   return { changes };
 }
 
+function checkCondition(rule, vars) {
+  if (rule === null || ['string', 'number', 'boolean'].includes(typeof rule)) return '';
+  if (Array.isArray(rule)) return rule.map((entry) => checkCondition(entry, vars)).find(Boolean) ?? '';
+  const keys = typeof rule === 'object' ? Object.keys(rule) : [];
+  if (keys.length !== 1 || !CONDITION_OPERATORS.has(keys[0])) {
+    return `Unsupported condition operator: ${keys.join(', ') || typeof rule}. Supported: ${[...CONDITION_OPERATORS].join(', ')}.`;
+  }
+  const [op] = keys;
+  if (op !== 'var') return checkCondition(rule[op], vars);
+  const [name, ...rest] = [rule.var].flat();
+  if (typeof name !== 'string' || rest.length) return 'A condition var must name one field, with no default.';
+  vars.push(name);
+  return '';
+}
+
+// UE `condition` (JsonLogic): validated once per model, before any field resolves. A field whose rule reads
+// itself, an unknown or classes field, or a loop of conditions gets an error instead of a rule.
+function modelConditions(definitions) {
+  const named = new Map(definitions.filter((definition) => typeof definition?.name === 'string')
+    .map((definition) => [definition.name, definition]));
+  const conditions = new Map();
+  named.forEach((definition, name) => {
+    const { condition } = definition;
+    if (condition === undefined) return;
+    if (typeof condition !== 'boolean' && (!condition || typeof condition !== 'object' || Array.isArray(condition))) {
+      conditions.set(name, { error: 'Model condition must be a JsonLogic rule or true/false.' });
+      return;
+    }
+    const vars = [];
+    const error = checkCondition(condition, vars);
+    const unknown = vars.find((other) => other === name || !named.has(other) || isClassesField(named.get(other)));
+    conditions.set(name, error || unknown === undefined ? { error, vars }
+      : { error: `A condition var must name another content field in this model: ${unknown}` });
+  });
+  const loops = (name, path) => path.includes(name)
+    || (conditions.get(name)?.vars ?? []).some((other) => loops(other, [...path, name]));
+  conditions.forEach((entry, name) => {
+    if (!entry.error && entry.vars.some((other) => loops(other, [name]))) {
+      entry.error = 'Model conditions cannot depend on each other in a loop.';
+    }
+  });
+  return conditions;
+}
+
 function unsupportedModelSettings(definition) {
   const unsupported = Object.keys(definition).filter((key) => !MODEL_FIELD_KEYS.has(key));
   const { ew } = definition;
@@ -506,6 +551,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     });
   });
   const names = model.fields.map((definition) => definition?.name);
+  const conditions = modelConditions(model.fields);
   const scopes = multi ? [...root.children] : [root];
   const fields = scopes.flatMap((scope, itemIndex) => model.fields.flatMap((definition, index) => {
     const invalid = (error) => ({
@@ -531,6 +577,8 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       const { error } = classesGroup(definition);
       return error && !itemIndex ? invalid(error) : [];
     }
+    const conditionError = conditions.get(definition.name)?.error;
+    if (conditionError) return invalid(conditionError);
     const valueType = definition.component === 'number' ? 'number' : 'string';
     if (!MODEL_COMPONENTS.has(definition.component)
       || (definition.valueType !== undefined && definition.valueType !== valueType)) {
@@ -619,6 +667,10 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       error: field.readOnly ? 'This content cannot be edited safely with the current controls.' : '',
     };
   }));
+  fields.forEach((field) => {
+    const condition = field.name && model.fields.find((definition) => definition?.name === field.name)?.condition;
+    if (condition !== undefined) field.condition = condition;
+  });
   const richCells = fields.filter((field) => field.type === 'richtext' && field.target);
   fields.forEach((field) => {
     if (!field.target) return;
