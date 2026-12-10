@@ -420,40 +420,132 @@ can use; blank means everything, and they inherit like the other columns:
 | --- | --- | --- | --- | --- | --- |
 | hero | | Body | richtext | strong, em, link | body, h2, eyebrow |
 
-- `marks` is a comma-separated list of `strong`, `em` (or `accent`), `link`,
-  `lists` and `buttons`.
-- `styles` is a comma-separated list of `body`, `h1` to `h6` and `eyebrow`.
+- `marks` is a comma-separated list of `strong`, `em`, `link`, `lists` and
+  `buttons`.
+- `styles` is a comma-separated list of `body`, `h1` to `h6` and the names of
+  the site's custom styles (see below).
 - An unknown value is shown as a configuration error instead of an editor.
 
 The cell is stored as plain HTML: paragraphs, `h1`–`h6`, `ul`/`ol` lists,
 `strong`, `em`, line breaks and links (`http`, `https`, `mailto`, `tel` or a
-relative link on the site). An eyebrow is stored as `<p>[[eyebrow|text]]</p>`.
-A button is a paragraph holding only a link wrapped in `strong` or `em`, or
-both. Marks are written the way DA stores them: `em` outside `strong` outside
-the link.
+relative link on the site). A button is a paragraph holding only a link wrapped
+in `strong` or `em`, or both (author-kit's rule, limited to paragraphs). Marks
+are written the way DA stores them: `em` outside `strong` outside the link.
 
-`em` is the **Accent** tool. The editor shows it as muted text, not italic,
-because that is how the site renders it.
+##### Site settings
 
-Bold and Accent work like a document editor: a button shows as on only when the
+Without any setup the editor follows author-kit: **Bold** (`strong`) and
+**Italic** (`em`, shown in italic), no custom styles, and three button variants:
+**Primary** (`strong`), **Secondary** (`em`) and **Accent** (`em` and `strong`).
+A site whose code renders these differently can say so in an optional
+`richtext` sheet in its block library index, next to `fields`:
+
+| kind | name | label | value |
+| --- | --- | --- | --- |
+| style | eyebrow | Eyebrow | `[[eyebrow\|{text}]]` |
+| button | primary | Primary | strong |
+| button | glass | Glass | em strong |
+| mark | em | Accent | |
+| preview | | | /styles/rich-text-preview.css |
+
+- `style` adds a paragraph style. `value` is how the site's code expects it
+  stored, with `{text}` once and text on both sides of it; the example stores an
+  eyebrow as `<p>[[eyebrow|text]]</p>`. Its `name` can then be listed in
+  `styles`, and `label` is shown in **Text style**.
+- `button` rows replace the default variants. `value` is `strong`, `em` or
+  `em strong`, and `label` is shown in **Add button** and **Edit button**. A
+  button whose variant the site does not list stays editable but cannot be
+  extended, and **Edit button** shows its variant as **Current style**.
+- `mark` relabels `strong` or `em` in the toolbar.
+- `preview` is a stylesheet for the editing surface. It must be an `https` URL
+  on the same origin as the library index (a relative path is read from the
+  index), so a library served over `http` locally cannot use one. It is
+  fetched the same way as the index, with DA authentication on
+  `content.da.live`, once per URL, and applied to the editor's shadow root
+  when it arrives; fields do not wait for it. `@import` rules in it are
+  ignored. If it cannot be fetched, rich text fields show a warning above the
+  editor and go on working without the site's styling, and it is not fetched
+  again until the library is reloaded. It can style
+  `p[data-style="<name>"]` for a custom style, `p[data-buttons]` for a row of
+  buttons and `[data-button="<name>"]` for each button's text (empty for a
+  variant the site does not list).
+
+`name` and `kind` are case-insensitive, `label` defaults to `name`, and empty
+rows are skipped. A row the editor cannot use, or a name or button value set
+twice, shows a configuration error on every rich text field instead of an
+editor; only the first of a repeated row is kept.
+
+Bold and Italic work like a document editor: a button shows as on only when the
 whole selection has the mark, and clicking it adds the mark unless the whole
 selection already has it.
 
-A cell with anything else, such as images, tables, underline, link targets, bold
-or italic nested inside the same formatting, or formatting the field does not
-allow, stays read-only: the sidebar explains why and never rewrites it.
+A cell is read using DA's own parser, which the sidebar loads from da.live the
+first time a block with a `richtext` field is selected. Blocks without one never
+load it. While it loads, the field shows **Loading editor…**. If it cannot load,
+the field shows that the rich text editor is unavailable, writes nothing, and
+the block's other fields keep working.
+
+A cell the editor cannot keep exactly stays read-only, and the sidebar says so
+without quoting the content. Examples are images, tables, underline, link
+targets, unsafe links or unknown attributes. The editor never rewrites such a
+cell.
+
+Formatting that the field's `marks` or `styles` do not offer but the cell
+already has, such as a button in a field without `buttons`, stays
+editable. You can keep it, delete it or remove it, but you cannot extend it.
+When the selection has such formatting, the toolbar shows **Bold**, **Italic**,
+**Remove link**, the text style or the list button for it, to remove it only.
+Typing, pasting or dropping inside it, or applying it elsewhere, is refused with
+a notice and changes nothing. Undo cannot bring it back once the field's
+settings change or you move to another cell.
+
+Editing works like a document editor:
+- **Enter** starts a new paragraph, or a new list item in a list.
+- **Shift+Enter** breaks the line.
+- **Tab** and **Shift+Tab** indent and outdent list items.
+- **Ctrl/Cmd+B**, **Ctrl/Cmd+I** and **Ctrl/Cmd+Z** (redo **Ctrl/Cmd+Shift+Z**
+  or **Ctrl/Cmd+Y**) work as usual.
+- Text typed right after a link is not linked. Text typed at the start or end
+  of a button goes in a new paragraph, so the button stays whole. A new line or
+  paragraph after a button does not carry its formatting.
+- Text committed by an input method inside a link stays in the link.
+
+The toolbar has:
+- **Text style**.
+- **Bold** and **Italic**, or the site's labels for them.
+- **Link**, which edits or removes the whole link or button around the
+  selection.
+- **Bulleted list** and **Numbered list** (`lists`).
+- **Add button** and **Edit button** (`buttons`), which change a button as a
+  whole and keep its variant.
+- **Undo** and **Redo**.
+
+Controls the field does not allow are not offered.
+
+Pasting and dropping keep text, paragraphs, headings, lists, line breaks, bold,
+italic and safe absolute links, then apply the field's settings. Scripts,
+frames, images, styles, attributes and other markup are dropped, and so are
+unsafe links (their text is kept). A pasted or dropped relative link would point
+somewhere else on this site, so the editor asks first: **Paste without links**
+inserts the text without its links, and **Cancel** inserts nothing.
 
 Rich text is not saved on blur. Select **Save changes** to write the cell, or
-**Discard changes** to return to the saved content. If the block changed on the
-canvas since you started editing, the save is refused as a conflict
-(`STALE_LIVE`) and your draft is kept until you discard it. DA may rewrite the
-markup as it stores it, for example by keeping formatting off line breaks; the
-sidebar accepts the stored version as saved instead of treating the difference
-as a conflict.
+**Discard changes** to return to the saved content. Typing back to the saved
+content also clears the draft. Two values are the same when DA would store them
+the same way, so a canvas update that only re-normalizes the cell is not a
+conflict. DA's live editing markup, such as collaborators' cursors, is ignored.
+
+If the block really changed on the canvas since you started editing, the save is
+refused as a conflict (`STALE_LIVE`) and your draft is kept until you discard
+it. After a save, the sidebar accepts what the page returned for that exact
+write as the new saved value, even if a newer canvas update arrived first. If
+the page's reply cannot be read, or the write failed or timed out, the draft is
+kept and nothing is retried. **Save changes** is refused until the page sends a
+newer version of the document, because the write may have landed.
 
 The formatting toolbar is one Tab stop: move between its controls with the arrow
 keys, Home and End. In the Link or Button panel, Escape closes the panel without
-applying it.
+applying it and returns focus to the toolbar button that opened it.
 
 ## Using the sidebar
 
@@ -491,6 +583,9 @@ written cell then follows the same autosave.
 | A field is read-only | Check document permissions and content structure. Mixed text/image fields and fields with multiple images are not editable through the sidebar. Complex rich or nested markup is editable only in a `richtext` field that can keep all of it (see [Rich text](#rich-text)). |
 | A library template cannot load | Check its library entry and document availability, then click **Retry loading library**. Other successfully loaded templates remain usable. |
 | An edit conflicts with a canvas update | Review the latest canvas content. **Discard changes** clears pending edits, including rich text drafts, and returns to the latest live values without reloading the document. A rich text field also has its own **Discard changes** for its draft. |
+| The rich text editor is unavailable | The sidebar could not load DA's parser or editor from da.live. Reload the extension. Other fields keep working, and rich text fields stay read-only and write nothing. |
+| A rich text change is refused with a notice | The field's `marks` or `styles` do not allow that formatting. The cell may already use it, but you can only keep or remove it. Ask for the field's settings to be changed if authors need it. |
+| `UNCONFIRMED` after **Save changes** | The page did not return a readable copy of the cell. Your draft is kept. Wait for the canvas to update, check the cell, then save again or discard. |
 
 Edits are checked against the captured document and selected block before being
 applied. If the selection moves or the document changes while you are editing,

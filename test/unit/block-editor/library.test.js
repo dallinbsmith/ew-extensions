@@ -1,7 +1,7 @@
 import { expect } from '@esm-bundle/chai';
 import {
   parseVariants, getBlockTableHtml, getBlockFieldTemplate, getBlockVariantOptions,
-  getBlockVariantChoices, configureLibrary, loadBlockLibrary, resetBlockLibraryCache,
+  getBlockVariantChoices, configureLibrary, loadBlockLibrary, loadStylesheet, resetBlockLibraryCache,
 } from '../../../tools/block-editor/library.js';
 import {
   getConfig, validateBase, isLocalHost, setAdminEnvironment, ADMIN_URLS,
@@ -124,6 +124,60 @@ describe('block editor library fields sheet', () => {
     });
     expect((await loadBlockLibrary('org', 'site')).fields.map((row) => row.field)).to.deep.equal(['B', 'A']);
     expect((await loadBlockLibrary('', 'site')).fields).to.deep.equal([]);
+  });
+
+  it('keeps each richtext row with the index it came from', async () => {
+    const responses = new Map([
+      [`${origin}/a.json`, { data: [], richtext: { data: [{ kind: 'style', name: 'eyebrow' }] } }],
+      [`${origin}/b.json`, { data: [] }],
+      [`${origin}/c.json`, { data: [], richtext: { data: [{ kind: 'preview', value: '/p.css' }] } }],
+    ]);
+    window.fetch = async (url) => Response.json(responses.get(url));
+    configureLibrary({
+      getEditorConfig: async () => ({
+        configs: [{ library: { data: [{ title: 'Blocks', path: [...responses.keys()].join(',') }] } }],
+      }),
+      daFetch: () => { throw new Error('Unexpected authenticated fetch.'); },
+    });
+    expect((await loadBlockLibrary('org', 'site')).richtext).to.deep.equal([
+      { kind: 'style', name: 'eyebrow', source: `${origin}/a.json` },
+      { kind: 'preview', value: '/p.css', source: `${origin}/c.json` },
+    ]);
+    expect((await loadBlockLibrary('', 'site')).richtext).to.deep.equal([]);
+  });
+
+  it('loads a stylesheet once per URL, with DA authentication on DA content, and keeps a failure until reset', async () => {
+    const href = 'https://content.da.live/org/site/styles/preview.css';
+    const calls = [];
+    let status = 401;
+    configureLibrary({
+      daFetch: async (url, options) => {
+        calls.push([url, options]);
+        return new Response('p { color: red; }', { status });
+      },
+    });
+    const failure = async () => loadStylesheet(href).then(() => '', (error) => error.message);
+    expect(await failure()).to.equal(`Unable to fetch ${href}: 401`);
+    status = 200;
+    expect(await failure()).to.equal(`Unable to fetch ${href}: 401`);
+    resetBlockLibraryCache();
+    const [first, second] = await Promise.all([loadStylesheet(href), loadStylesheet(href)]);
+    expect([first === second, first.cssRules[0].cssText]).to.deep.equal([true, 'p { color: red; }']);
+    expect(calls).to.deep.equal([[href, { noRedirect: true }], [href, { noRedirect: true }]]);
+  });
+
+  it('leaves no unhandled rejection when nobody waits for a failed stylesheet', async () => {
+    const unhandled = [];
+    const record = (event) => { unhandled.push(event.reason); event.preventDefault(); };
+    window.addEventListener('unhandledrejection', record);
+    configureLibrary({ daFetch: async () => new Response('', { status: 500 }) });
+    try {
+      loadStylesheet('https://content.da.live/org/site/styles/unwatched.css');
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      expect(unhandled).to.deep.equal([]);
+    } finally {
+      window.removeEventListener('unhandledrejection', record);
+    }
   });
 });
 

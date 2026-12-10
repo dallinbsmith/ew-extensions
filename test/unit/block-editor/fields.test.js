@@ -2,7 +2,7 @@ import { expect } from '@esm-bundle/chai';
 import {
   buildBlockFieldDefinitions, resolveBlockFields, matchFieldCount, isMultiBlockConfigured,
   processBlockOptions, EditorSession, sameTarget, blockFieldStructure, resolveFieldOptions,
-  mapBlockRows, planRowInsertion, planRowRemoval, describeExtraRows,
+  mapBlockRows, planRowInsertion, planRowRemoval, describeExtraRows, richProjection,
 } from '../../../tools/block-editor/fields.js';
 import { describeBlock } from '../../../tools/block-editor/document.js';
 
@@ -293,21 +293,30 @@ describe('revision-bound draft lifecycle', () => {
       const edit = session.edit(field, 'value', 'Typing');
       session.draft(field, 'value', 'More typing');
       session.receive(state(2, [['Typing', 'Caption']]));
-      expect(session.acknowledge(edit, 'value', 'Typing')).to.equal(true);
+      expect(session.acknowledge(edit, 'value', 'Typing', session.snapshot)).to.equal(true);
       expect(session.value(at(session.snapshot), 'value')).to.equal('More typing');
       const next = session.edit(field, 'value', 'More typing');
       expect(next.conflict).to.equal(false);
       expect(next.request.revision).to.equal(2);
       session.receive(state(3, [['More typing', 'Caption']]));
-      session.acknowledge(next, 'value', 'More typing');
+      session.acknowledge(next, 'value', 'More typing', session.snapshot);
       expect(session.drafts.size).to.equal(0);
+    });
+
+    it('acknowledges a write against its exact reply, so a newer collaborator value is a conflict', () => {
+      const edit = session.edit(field, 'value', 'Blue');
+      session.draft(field, 'value', 'Green');
+      const reply = state(2, [['Blue', 'Caption']]);
+      session.receive(state(3, [['Yellow', 'Caption']]));
+      expect(session.acknowledge(edit, 'value', 'Blue', reply)).to.equal(true);
+      expect(session.edit(field, 'value', 'Green').conflict).to.equal(true);
     });
 
     it('can restore the original value after an acknowledged intermediate edit', () => {
       const edit = session.edit(field, 'value', 'Typing');
       session.draft(field, 'value', 'Title');
       session.receive(state(2, [['Typing', 'Caption']]));
-      session.acknowledge(edit, 'value', 'Typing');
+      session.acknowledge(edit, 'value', 'Typing', session.snapshot);
       expect(session.edit(field, 'value', 'Title').request.revision).to.equal(2);
     });
 
@@ -323,11 +332,11 @@ describe('revision-bound draft lifecycle', () => {
       const captionKey = session.draft(caption, 'value', 'Typing caption');
       session.draft(secondTitle, 'value', 'New second title');
       session.receive(state(2, [['New title', 'Caption'], ['Second title', 'Second caption']]));
-      session.acknowledge(first, 'value', 'New title');
+      session.acknowledge(first, 'value', 'New title', session.snapshot);
       expect(session.drafts.get(captionKey).revision).to.equal(2);
       const second = session.edit(secondTitle, 'value', 'New second title');
       session.receive(state(3, [['New title', 'Caption'], ['New second title', 'Second caption']]));
-      session.acknowledge(second, 'value', 'New second title');
+      session.acknowledge(second, 'value', 'New second title', session.snapshot);
       expect(session.drafts.get(captionKey).revision).to.equal(3);
       expect(session.edit(caption, 'value', 'Typing caption').conflict).to.equal(false);
     });
@@ -346,7 +355,7 @@ describe('revision-bound draft lifecycle', () => {
       at(next).href = '/same';
       at(next, 0, 1).href = '/same';
       session.receive(next);
-      expect(session.acknowledge(edit, 'value', 'Second')).to.equal(true);
+      expect(session.acknowledge(edit, 'value', 'Second', session.snapshot)).to.equal(true);
       const link = session.edit(field, 'href', '/new');
       expect(link.conflict).to.equal(false);
       expect(link.request.revision).to.equal(2);
@@ -372,7 +381,7 @@ describe('revision-bound draft lifecycle', () => {
       const edit = session.edit(field, 'value', 'Typing ');
       session.draft(field, 'value', 'More typing');
       session.receive(state(2, [['Typing', 'Caption']]));
-      expect(session.acknowledge(edit, 'value', 'Typing ')).to.equal(true);
+      expect(session.acknowledge(edit, 'value', 'Typing ', session.snapshot)).to.equal(true);
       expect(session.edit(field, 'value', 'More typing').conflict).to.equal(false);
       expect(session.edit(field, 'value', 'Typing')).to.equal(null);
     });
@@ -555,7 +564,10 @@ describe('block editor optional rows', () => {
     expect(missing.error).to.not.equal('');
   });
 
-  it('maps a rich text row next to an optional row and keeps it editable', () => {
+  it('maps a rich text row next to an optional row and keeps it editable', async () => {
+    const { loadDaDeps } = await import('../../../tools/block-editor/rich/da-deps.js');
+    const { createRichCodec } = await import('../../../tools/block-editor/rich/codec.js');
+    const { inspectCell } = createRichCodec(await loadDaDeps());
     const definitions = buildBlockFieldDefinitions({
       template: page(['<p>Body</p>', '<p>Note</p>']),
       item: { fields: metadata(`<tr><td>Fields</td></tr>${trs(['Body', 'Note'])}`) },
@@ -563,10 +575,30 @@ describe('block editor optional rows', () => {
     [[['<p>Long <strong>story</strong></p>', '<p>Small print</p>'], { 0: 0, 1: 1 }, []], [['<p>Only</p>'], { 0: 0 }, [1]]]
       .forEach(([rows, bindings, absent]) => {
         expect(rowMap(rows, definitions)).to.deep.equal([bindings, absent, [], []]);
-        const [body] = resolveBlockFields(page(rows), definitions);
+        const [body] = resolveBlockFields(page(rows), definitions, { rich: { ...richProjection(definitions), inspectCell } });
         expect(body).to.include({ type: 'richtext', readOnly: false, error: '' });
         expect(body.target).to.deep.equal({ attribute: 'source-block', index: 0, rowIndex: 0, cellIndex: 0 });
       });
+  });
+
+  it('compares a rich draft on the page row its optional row is bound to', async () => {
+    const { loadDaDeps } = await import('../../../tools/block-editor/rich/da-deps.js');
+    const { createRichCodec } = await import('../../../tools/block-editor/rich/codec.js');
+    const { inspectCell } = createRichCodec(await loadDaDeps());
+    const definitions = buildBlockFieldDefinitions({
+      template: page([['body', '<p>Text</p>'], ['theme', 'dark']]),
+      item: { fields: metadata(`<tr><td>Fields</td></tr>${trs([['IGNORE', 'Body'], ['IGNORE', 'Theme']])}`) },
+    }, { isOptional: (label) => label === 'Body', rich: (label) => label === 'Body' });
+    const current = page([['theme', 'dark'], ['body', '<p>Text</p>']]);
+    const session = new EditorSession();
+    session.rich = { ...richProjection(definitions), inspectCell };
+    session.receive({
+      documentId: 'doc', revision: 1, editable: true, selectedBlock: current.target, blocks: [current],
+    });
+    const body = resolveBlockFields(current, definitions, { rich: session.rich }).find((field) => field.type === 'richtext');
+    expect(body).to.include({ readOnly: false, value: '<p>Text</p>' });
+    session.draft(body, 'value', '<p>New</p>');
+    expect(session.edit(body, 'value', '<p>New</p>').conflict).to.equal(false);
   });
 
   it('stays inactive for multi items, IGNORE-only optional labels and non-optional templates', () => {
@@ -622,5 +654,112 @@ describe('block editor optional rows', () => {
     expect(blockFieldStructure(page(['<h1>H</h1>', ['size', '1']]))).to.equal(blockFieldStructure(base));
     expect(keyed(['<h1>Other</h1>', ['  SCALE ', '2']])).to.equal(keyed(['<h1>H</h1>', ['scale', '1']]));
     expect(keyed(['<h1>H</h1>', ['size', '1']])).to.not.equal(keyed(['<h1>H</h1>', ['scale', '1']]));
+  });
+});
+
+describe('rich text fields (v2)', () => {
+  const tableHtml = (rows) => `<table><tr><td>Hero</td></tr>${rows.map((cell) => `<tr><td>${cell}</td></tr>`).join('')}</table>`;
+  const block = (...cells) => describeBlock({ html: tableHtml(cells), index: 0 });
+  const definitionsFor = (options = {}) => buildBlockFieldDefinitions({
+    template: block('<p>Body</p>', '<p>Note</p>'),
+    item: { fields: metadata('<tr><td>Fields</td></tr><tr><td>Body</td></tr><tr><td>Note</td></tr>') },
+  }, { rich: (label) => label === 'Body', ...options });
+  const sent = '<p><strong>xy</strong></p>';
+  const typed = '<p><strong>xyz</strong></p>';
+  let codec;
+  const richFor = (definitions) => ({ ...richProjection(definitions), inspectCell: codec.inspectCell });
+  const body = (definitions, current, rich) => resolveBlockFields(current, definitions, rich ? { rich } : undefined)
+    .find((field) => field.type === 'richtext');
+
+  before(async () => {
+    const { loadDaDeps } = await import('../../../tools/block-editor/rich/da-deps.js');
+    const { createRichCodec } = await import('../../../tools/block-editor/rich/codec.js');
+    codec = createRichCodec(await loadDaDeps());
+  });
+
+  [['unmapped', {}], ['mapped', { isOptional: (label) => label === 'Note' }]].forEach(([path, options]) => {
+    [
+      ['an unparsed field read-only, hiding raw HTML', '<p><b>Raw</b></p>', false, { readOnly: true, value: '' }],
+      ['a ready field to its canonical key', '<p><strong><em>Long</em></strong> <b>story</b></p>', true,
+        { readOnly: false, value: '<p><em><strong>Long</strong></em> <strong>story</strong></p>', error: '' }],
+      ['a cell it cannot preserve read-only with a reason', '<p><span class="SECRET">a</span></p>', true, { readOnly: true }],
+    ].forEach(([name, html, parsed, expected]) => {
+      it(`resolves ${name} (${path})`, () => {
+        const definitions = definitionsFor(options);
+        const field = body(definitions, block(html, '<p>n</p>'), parsed && richFor(definitions));
+        expect(field).to.include(expected);
+        expect(field.target).to.include({ rowIndex: 0, cellIndex: 0 });
+        if (!parsed) expect(field.value).to.not.equal(html);
+        if (expected.readOnly && parsed) expect(field.reason).to.be.a('string').and.not.equal('').and.not.include('SECRET');
+      });
+    });
+  });
+
+  describe('drafts and acknowledgement', () => {
+    let definitions;
+    let session;
+    let field;
+    let edit;
+    const snapshot = (revision, html, documentId = 'doc') => {
+      const current = block(html, '<p>n</p>');
+      return {
+        documentId, revision, liveBlockSignature: `sig-${revision}`, editable: true, selectedBlock: current.target, blocks: [current],
+      };
+    };
+    const ack = (html) => ({
+      reply: snapshot(2, html),
+      richAck: { sentKey: sent, received: codec.inspectCell(html, { source: 'live' }) },
+    });
+    const drafts = () => [...session.drafts.values()].map(({ value, base }) => ({ value, base }));
+
+    beforeEach(() => {
+      definitions = definitionsFor();
+      session = new EditorSession();
+      session.rich = richFor(definitions);
+      const first = snapshot(1, '<p><strong>x</strong></p>');
+      session.receive(first);
+      field = body(definitions, first.blocks[0], session.rich);
+      session.draft(field, 'value', sent);
+    });
+
+    [
+      ['an equivalent remote update', '<p data-prose-index="1"><b>x</b></p>', false],
+      ['a real remote change', '<p>someone else</p>', true],
+    ].forEach(([name, html, conflict]) => {
+      it(`sees ${name} as conflict: ${conflict}`, () => {
+        session.receive(snapshot(2, html));
+        expect(session.edit(field, 'value', sent).conflict).to.equal(conflict);
+      });
+    });
+
+    it('clears the draft when the author types back to the base', () => {
+      expect(session.edit(field, 'value', '<p><strong>x</strong></p>')).to.equal(null);
+      expect(session.drafts.size).to.equal(0);
+    });
+
+    // [name, newer typing, live update before the reply, reply, acknowledged, drafts left, conflict on the next edit]
+    [
+      ['the exact reply', null, null, () => ack(sent), true, []],
+      ['DA normalization of the reply', null, '<p data-prose-index="2"><b>xy</b></p>', () => ack('<p data-prose-index="2"><b>xy</b></p>'), true, []],
+      ['the reply under newer typing', typed, null, () => ack(sent), true, [{ value: typed, base: sent }]],
+      ['the exact A reply after a newer B live update', null, '<p>B from someone else</p>', () => ack(sent), true, [], false],
+      ['the exact A reply after B, under newer typing', typed, '<p>B from someone else</p>', () => ack(sent), true, [{ value: typed, base: sent }], true],
+      ['the exact A reply after a B that only normalizes it', typed, '<p data-prose-index="7"><b>xy</b></p>', () => ack(sent), true,
+        [{ value: typed, base: sent }], false],
+      ['an unreadable reply', null, null, () => ack('<p><font>xy</font></p>'), false, [{ value: sent, base: '<p><strong>x</strong></p>' }]],
+    ].forEach(([name, newer, live, reply, acknowledged, left, conflict]) => {
+      it(`${acknowledged ? 'acknowledges' : 'refuses'} ${name}`, () => {
+        edit = session.edit(field, 'value', sent);
+        if (newer) session.draft(field, 'value', newer);
+        if (live) session.receive(snapshot(3, live));
+        expect(session.acknowledgeRich(edit, reply())).to.equal(acknowledged);
+        expect(drafts()).to.deep.equal(left);
+        if (live) expect(session.snapshot.revision).to.equal(3);
+        if (conflict === undefined) return;
+        const latest = newer ? field : body(definitions, session.snapshot.blocks[0], session.rich);
+        if (!newer) expect(latest).to.include({ value: live, readOnly: false });
+        expect(session.edit(latest, 'value', newer ?? live.replace('</p>', '!</p>')).conflict).to.equal(conflict);
+      });
+    });
   });
 });

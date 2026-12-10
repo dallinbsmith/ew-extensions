@@ -2,6 +2,7 @@ import { expect } from '@esm-bundle/chai';
 import { nothing } from 'da-lit';
 import { processBlockOptions } from '../../../tools/block-editor/fields.js';
 import { getTokenFields } from '../../../tools/block-editor/schema.js';
+import { previewWarning, richConfig, withPreview } from '../../../tools/block-editor/rich-config.js';
 
 // The da-lit stub keeps templates as { strings, values }. Inline the values, escaped and quoted as Lit
 // would bind them, and parse the markup inertly so tests can query it.
@@ -75,7 +76,7 @@ describe('block editor sidebar workflow', () => {
                 ? change.value : change.href;
             });
             sdk.callback(next);
-            return next;
+            return { ...next, reply: next };
           }
           return { documentId: request.documentId, revision: request.revision + 1 };
         },
@@ -592,7 +593,7 @@ describe('block editor sidebar workflow', () => {
     const apply = sdk.actions.applyChanges;
     sdk.actions.applyChanges = async () => {
       showTextFields(['Remote title', 'Second'], 3);
-      return element._session.snapshot;
+      return { ...element._session.snapshot, reply: element._session.snapshot };
     };
     try {
       await element._commitText(current, 'Typing');
@@ -1253,6 +1254,56 @@ describe('block editor sidebar workflow', () => {
         await element._loadFields();
         expect(element._fieldSchema.size).to.equal(0);
       } finally {
+        window.fetch = originalFetch;
+        library.configureLibrary(sdk.actions);
+        library.resetBlockLibraryCache();
+      }
+    });
+
+    it('publishes fields without waiting for the preview stylesheet, and keeps its failure until reset', async () => {
+      const { describeBlock } = await import('../../../tools/block-editor/document.js');
+      const { config } = await import('../../../tools/block-editor/config.js');
+      const originalFetch = window.fetch;
+      const originalLibrary = config.library;
+      const index = 'https://library.test/library.json';
+      config.library = index;
+      const css = { fetches: 0, settle: null };
+      window.fetch = async (url) => {
+        if (url.endsWith('.css')) {
+          css.fetches += 1;
+          return new Promise((resolve, reject) => { css.settle = reject; });
+        }
+        return url === index ? Response.json({
+          data: [{ name: 'content', path: 'https://library.test/content' }],
+          richtext: { data: [{ kind: 'preview', value: '/preview.css' }] },
+        }) : new Response(`<main><div>
+          <div class="content"><div><div><p>Title</p></div></div></div>${fieldsMetadata(['Title'])}</div></main>`);
+      };
+      const actions = {
+        ...sdk.actions,
+        describeBlock: async (args) => describeBlock(args),
+      };
+      library.configureLibrary(actions);
+      library.resetBlockLibraryCache();
+      element._hashState = { org: 'org', site: 'site' };
+      element._actions = actions;
+      const select = async () => {
+        const selected = describeBlock({ html: '<table><tr><td>content</td></tr><tr><td><p>Hello</p></td></tr></table>' });
+        sdk.callback({ ...snapshot(3), blocks: [selected], selectedBlock: selected.target });
+        await element._reloadLibrary();
+      };
+      try {
+        await select();
+        expect([element._fields.map((current) => current.label), element._richWarning]).to.deep.equal([['Title'], '']);
+        css.settle(new Error('offline'));
+        await new Promise((resolve) => { setTimeout(resolve); });
+        const warning = previewWarning({ preview: 'https://library.test/preview.css' });
+        expect([element._richWarning, element._richConfig.error]).to.deep.equal([warning, '']);
+        await select();
+        await new Promise((resolve) => { setTimeout(resolve); });
+        expect([css.fetches, element._richWarning]).to.deep.equal([1, warning]);
+      } finally {
+        config.library = originalLibrary;
         window.fetch = originalFetch;
         library.configureLibrary(sdk.actions);
         library.resetBlockLibraryCache();
@@ -1965,6 +2016,247 @@ describe('block editor sidebar workflow', () => {
       nextRows = scaled;
       await act(1, 'add');
       expect(element.shadowRoot.activeElement?.closest('.ew-block-field')?.dataset.field).to.equal('Scale');
+    });
+  });
+  describe('rich text fields (v2)', () => {
+    const richTarget = { ...blockTarget, rowIndex: 0, cellIndex: 0 };
+    const richField = (extra = {}) => ({
+      key: 'body', label: 'Body', type: 'richtext', target: richTarget, readOnly: false, value: '<p><strong>x</strong></p>',
+      uses: ['strong'], schema: {}, items: [], error: '', ...extra,
+    });
+    const control = (value) => renderDom(element._renderRichControl(value));
+    const bound = (template, name) => {
+      if (Array.isArray(template)) return template.map((entry) => bound(entry, name)).find((value) => value !== undefined);
+      if (!template?.strings) return undefined;
+      const index = template.strings.findIndex((text) => text.endsWith(`${name}=`));
+      return index >= 0 ? template.values[index] : template.values.map((value) => bound(value, name)).find((value) => value !== undefined);
+    };
+    const richCell = (revision, html) => {
+      const next = structuredClone(snapshot(revision));
+      next.blocks[0].rows[0].cells[0] = { fields: [], html, richTarget };
+      return next;
+    };
+    const showRichCell = (html) => {
+      sdk.callback(richCell(1, html));
+      element._fieldDefinitions = [{
+        key: 'body', label: 'Body', type: 'richtext', rowIndex: 0, cellIndex: 0, rowCount: 1, cellCount: 1,
+      }];
+      return element._fields;
+    };
+
+    [['loading', '', 'Loading'], ['a dependency error', 'The rich text editor is unavailable: DA changed.', 'unavailable']]
+      .forEach(([name, error, shown]) => {
+        it(`shows ${name} before any loss gate`, () => {
+          element._richReady = false;
+          element._richError = error;
+          [richField(), richField({ readOnly: true, value: '' }), richField({ readOnly: true, reason: 'Cannot keep this.' })]
+            .forEach((value) => {
+              const dom = control(value);
+              expect(dom.body.textContent).to.include(shown).and.not.include('read-only').and.not.include('Cannot keep this.');
+              expect(dom.querySelector('ew-rich-text')).to.equal(null);
+            });
+        });
+      });
+
+    it('describes unparsed fields without DA, then parses them and hands the editor its codec, base and policy', async () => {
+      const [unparsed] = showRichCell('<p><b>x</b></p>');
+      expect(unparsed).to.include({ readOnly: true, value: '' });
+      expect(unparsed.value).to.not.equal('<p><b>x</b></p>');
+      await element._loadRich();
+      expect(element._richError).to.equal('');
+      expect(showRichCell('<p><b>x</b></p>')[0]).to.include({ readOnly: false, value: '<p><strong>x</strong></p>' });
+      const config = bound(element._renderRichControl(richField({ schema: { marks: ['strong', 'link'] } })), '.config');
+      expect(config.codec.inspectCell).to.be.a('function');
+      expect(config.baseKey).to.equal('<p><strong>x</strong></p>');
+      expect([...config.policy.allowed]).to.include.members(['strong', 'link', 'body']).and.not.include('em');
+      expect(config).to.include.keys('target', 'label', 'description');
+      expect(config.site).to.equal(element._richConfig);
+    });
+
+    it('reads cells with the site styles and grants the site button variants', async () => {
+      await element._loadRich();
+      element._richConfig = richConfig([
+        { kind: 'style', name: 'eyebrow', value: '[[eyebrow|{text}]]' },
+        { kind: 'button', name: 'glass', value: 'em strong' },
+      ]);
+      const config = bound(element._renderRichControl(richField({ schema: { marks: ['buttons'], styles: ['eyebrow'] } })), '.config');
+      expect(config.codec.inspectCell('<p>[[eyebrow|Kick]]</p>').doc.firstChild.attrs.style).to.equal('eyebrow');
+      expect([...config.policy.allowed]).to.have.members(['buttons', 'buttons em strong', 'eyebrow', 'body']);
+    });
+
+    [
+      ['a lossy field read-only with its reason', richField({ readOnly: true, reason: 'Cannot keep this.' }), false],
+      ['legacy formatting the policy does not allow as editable',
+        richField({ uses: ['buttons'], value: '<p><em><strong><a href="/g">Go</a></strong></em></p>', schema: { marks: ['strong'] } }), true],
+    ].forEach(([name, value, editor]) => {
+      it(`shows ${name}`, async () => {
+        await element._loadRich();
+        const dom = control(value);
+        expect(!!dom.querySelector('ew-rich-text')).to.equal(editor);
+        if (value.reason) expect(dom.body.textContent).to.include(value.reason);
+      });
+    });
+
+    describe('save and acknowledgement', () => {
+      const sent = '<p><strong>xy</strong></p>';
+      const typed = '<p><strong>xyz</strong></p>';
+      const remote = '<p>B from someone else</p>';
+      let codec;
+      let originalApply;
+      let writes;
+      let richKey;
+      const reply = (write, html, revision = write.request.revision + 1) => {
+        const [change] = write.request.changes;
+        const next = richCell(revision, html);
+        return {
+          ...next, reply: next, richAck: { sentKey: change.value, received: codec.inspectCell(html, { source: 'live' }) },
+        };
+      };
+      const settle = () => Array.from({ length: 6 }).reduce((turn) => turn.then(flush), Promise.resolve());
+      const richWrites = () => calls.filter(([name, request]) => name === 'applyChanges'
+        && request.changes.some((change) => change.type === 'setCellHtml')).length;
+      const draft = () => element._session.drafts.get(`${richKey}:value`);
+      const editorValue = () => bound(element._renderRichControl(element._fields[0]), '.value');
+      // Returns the pending Save wrapped, so awaiting the helper does not wait for the host's reply.
+      const start = async (value) => {
+        if (value) element._richChange(richKey, value);
+        const saving = element._saveRich(richKey);
+        await settle();
+        return [saving];
+      };
+      const settleWith = async (saving, outcome) => {
+        outcome();
+        await saving;
+        await settle();
+      };
+
+      before(async () => {
+        const { loadDaDeps } = await import('../../../tools/block-editor/rich/da-deps.js');
+        const { createRichCodec } = await import('../../../tools/block-editor/rich/codec.js');
+        codec = createRichCodec(await loadDaDeps());
+        originalApply = sdk.actions.applyChanges;
+      });
+
+      beforeEach(async () => {
+        writes = [];
+        sdk.actions.applyChanges = (request) => {
+          calls.push(['applyChanges', request]);
+          return new Promise((resolve, reject) => { writes.push({ request, resolve, reject }); });
+        };
+        await element._loadRich();
+        [{ key: richKey }] = showRichCell('<p><strong>x</strong></p>');
+      });
+
+      afterEach(() => { sdk.actions.applyChanges = originalApply; });
+
+      it('writes nothing while editing and writes the draft once on Save', async () => {
+        element._richChange(richKey, sent);
+        await settle();
+        expect(calls).to.deep.equal([]);
+        const [saving] = await start();
+        expect(richWrites()).to.equal(1);
+        expect(writes[0].request.changes).to.deep.equal([{
+          type: 'setCellHtml', target: richTarget, value: sent, styles: [],
+        }]);
+        await settleWith(saving, () => writes[0].resolve(reply(writes[0], '<p data-prose-index="2"><b>xy</b></p>')));
+        expect(draft()).to.equal(undefined);
+        expect(element._fieldErrorCode ?? '').to.equal('');
+        await start(typed);
+        expect(richWrites()).to.equal(2);
+      });
+
+      it('keeps the editor, draft, Save and Discard when the preview stylesheet fails after typing', async () => {
+        const sheet = Promise.withResolvers();
+        const settings = withPreview(
+          richConfig([{ kind: 'preview', value: '/p.css', source: 'https://main--site--org.aem.live/library.json' }]),
+          () => sheet.promise,
+        );
+        element._richConfig = settings;
+        element._watchPreview(settings);
+        element._richChange(richKey, typed);
+        sheet.reject(new Error('offline'));
+        await settle();
+        const dom = control(element._fields[0]);
+        const warning = dom.querySelector('.ew-block-field-warning');
+        expect([warning.getAttribute('role'), warning.textContent, dom.querySelector('[role=alert]')]).to.deep.equal([
+          'status', previewWarning(settings), null]);
+        expect([editorValue(), draft().value, element._richConfig]).to.deep.equal([typed, typed, settings]);
+        expect([...dom.querySelectorAll('button')].map((button) => [button.textContent, button.getAttribute('?disabled')]))
+          .to.deep.equal([['Save changes', 'false'], ['Discard changes', null]]);
+        await start();
+        expect(writes[0].request.changes[0].value).to.equal(typed);
+        element._discardRich(richKey);
+        expect(draft()).to.equal(undefined);
+      });
+
+      it('passes a clean live update to the editor without a write', async () => {
+        sdk.callback(richCell(2, '<p data-prose-index="1">Remote</p>'));
+        await settle();
+        expect(editorValue()).to.equal('<p>Remote</p>');
+        expect(bound(element._renderRichControl(element._fields[0]), '.config').baseKey).to.equal('<p>Remote</p>');
+        expect(calls).to.deep.equal([]);
+      });
+
+      it('adopts B after acknowledging an older A reply when nothing newer was typed', async () => {
+        const [saving] = await start(sent);
+        sdk.callback(richCell(3, remote));
+        await settleWith(saving, () => writes[0].resolve(reply(writes[0], sent, 2)));
+        expect(draft()).to.equal(undefined);
+        expect(element._session.snapshot.revision).to.equal(3);
+        expect(element._fields[0]).to.include({ value: remote, readOnly: false });
+        expect(editorValue()).to.equal(remote);
+        expect(element._fieldErrorCode ?? '').to.equal('');
+      });
+
+      it('keeps newer typing over an older A reply and refuses to save it over B', async () => {
+        const [saving] = await start(sent);
+        element._richChange(richKey, typed);
+        sdk.callback(richCell(3, remote));
+        await settleWith(saving, () => writes[0].resolve(reply(writes[0], sent, 2)));
+        expect(draft()).to.include({ value: typed, base: sent });
+        expect(element._session.snapshot.revision).to.equal(3);
+        await (await start())[0];
+        expect(richWrites()).to.equal(1);
+        expect(element._fieldErrorCode).to.equal('STALE_LIVE');
+        expect(draft()).to.include({ value: typed });
+      });
+
+      [
+        ['a malformed reply', (write) => write.resolve(reply(write, '<p><font>xy</font></p>')), true],
+        ['a failed write', (write) => write.reject(Object.assign(new Error('The host did not answer.'), { code: 'TIMEOUT' })), false],
+      ].forEach(([name, outcome, reason]) => {
+        it(`keeps the draft and sends nothing after ${name} until a fresh live snapshot arrives`, async () => {
+          await settleWith((await start(sent))[0], () => outcome(writes[0]));
+          expect(draft()).to.include({ value: sent });
+          if (reason) expect(String(element._fieldError ?? '')).to.not.equal('').and.not.include('font');
+          await start();
+          expect(richWrites()).to.equal(1);
+          if (reason) return;
+          sdk.callback(richCell(2, '<p><strong>x</strong></p>'));
+          await start();
+          expect(richWrites()).to.equal(2);
+          expect(writes[1].request.revision).to.equal(2);
+        });
+      });
+
+      [
+        ['the connection changes', () => { element._connection = {}; }],
+        ['the field target changes', () => {
+          const moved = richCell(2, sent);
+          moved.blocks[0].target = { ...blockTarget, index: 11 };
+          moved.selectedBlock = moved.blocks[0].target;
+          sdk.callback(moved);
+        }],
+      ].forEach(([name, change]) => {
+        it(`drops a queued Save when ${name}`, async () => {
+          const [first] = await start(sent);
+          element._richChange(richKey, typed);
+          const queued = element._saveRich(richKey);
+          change();
+          await settleWith(Promise.all([first, queued]), () => writes[0].resolve(reply(writes[0], sent)));
+          expect(richWrites()).to.equal(1);
+        });
+      });
     });
   });
 });

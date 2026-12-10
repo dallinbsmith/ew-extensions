@@ -4,6 +4,26 @@ import { EditorSession } from '../../../tools/block-editor/fields.js';
 import { getTokenFields, hasToken, replaceTokens } from '../../../tools/block-editor/schema.js';
 import { configureLibrary, loadBlockLibrary, resetBlockLibraryCache } from '../../../tools/block-editor/library.js';
 
+describe('block editor without rich fields', () => {
+  it('describes, edits and writes plain fields without loading DA', async () => {
+    let live = '<main><div><div class="hero"><div><div><h1>Plain</h1></div></div></div></div></main>';
+    const sendHTML = async (html, options) => {
+      live = live.replace(/<div class="hero">.*<\/div><\/div><\/div><\/div>/, `${html}</div>`);
+      return { ok: true, html: live, selection: { blockIndex: options.expected.blockIndex }, editable: true };
+    };
+    let snapshot;
+    const actions = createDocumentActions({ project: { org: 'org', repo: 'site', path: '/page' }, capabilities: { sendHTMLReplace: 1 }, actions: { sendHTML } }, { onSnapshot: (next) => { snapshot = next; } });
+    actions.receiveLiveDocument({ html: live, selection: { blockIndex: 0 }, editable: true });
+    const { documentId, revision, liveBlockSignature, selectedBlock } = snapshot;
+    await actions.applyChanges({
+      documentId, revision, liveBlockSignature, changes: [{ type: 'setText', target: { ...selectedBlock, rowIndex: 0, cellIndex: 0, fieldIndex: 0 }, value: 'Still plain' }],
+    });
+    actions.dispose();
+    expect(live).to.include('Still plain');
+    expect(performance.getEntriesByType('resource').map(({ name }) => name).filter((name) => /da-parser|da-y-wrapper|\/block-editor\/rich\//.test(name))).to.deep.equal([]);
+  });
+});
+
 describe('block editor live HTML replacement adapter', () => {
   const original = `<main><div><p>Keep outside content</p><div class="cards compact">
     <div><div><h3>Unique title</h3><p><a href="/old">Link label</a></p><ul><li>One</li><li>Two</li></ul><picture><img src="/media.png"></picture></div></div>
@@ -87,8 +107,7 @@ describe('block editor live HTML replacement adapter', () => {
   it('ignores DA editor markup in the live document', () => {
     select(0, `<main><div><div class="hero"><div><div><h2 data-prose-index="4">One<br class="ProseMirror-yjs-selection" style="color: red">two</h2><p data-prose-index="9">Hi<span class="ProseMirror-yjs-cursor">Ann</span></p></div></div></div></div></main>`);
     const [cell] = latest().blocks[0].rows[0].cells;
-    expect(cell.richReadOnly).to.equal(false);
-    expect(cell.html).to.equal('<h2>One<br>two</h2><p>Hi</p>');
+    expect(cell).to.not.have.property('richReadOnly');
   });
 
   it('reads library configuration through authenticated fetching, not document source', async () => {
@@ -325,9 +344,9 @@ describe('block editor live HTML replacement adapter', () => {
     const first = session.edit(title, 'value', 'New title');
     const saving = apply({ type: 'setText', target: title.target, value: 'New title' }, first.request);
     session.draft(link, 'value', 'New label');
-    await saving;
+    const { reply } = await saving;
     session.receive(latest());
-    expect(session.acknowledge(first, 'value', 'New title')).to.equal(true);
+    expect(session.acknowledge(first, 'value', 'New title', reply)).to.equal(true);
     const second = session.edit(link, 'value', 'New label');
     expect(second.conflict).to.equal(false);
     expect(second.request.revision).to.equal(latest().html);
@@ -345,14 +364,14 @@ describe('block editor live HTML replacement adapter', () => {
     const first = session.edit(title, 'value', 'First edit');
     const saving = apply({ type: 'setText', target: title.target, value: 'First edit' }, first.request);
     session.draft(title, 'value', 'Second edit');
-    await saving;
+    const { reply } = await saving;
     session.receive(latest());
-    expect(session.acknowledge(first, 'value', 'First edit')).to.equal(true);
+    expect(session.acknowledge(first, 'value', 'First edit', reply)).to.equal(true);
     const second = session.edit(title, 'value', 'Second edit');
     expect(second.conflict).to.equal(false);
-    await apply({ type: 'setText', target: title.target, value: 'Second edit' }, second.request);
+    const next = await apply({ type: 'setText', target: title.target, value: 'Second edit' }, second.request);
     session.receive(latest());
-    expect(session.acknowledge(second, 'value', 'Second edit')).to.equal(true);
+    expect(session.acknowledge(second, 'value', 'Second edit', next.reply)).to.equal(true);
     expect(live).to.include('<h3>Second edit</h3>');
     expect(session.drafts.size).to.equal(0);
   });
@@ -381,6 +400,79 @@ describe('block editor live HTML replacement adapter', () => {
     expect(latest().blocks[0].rows).to.have.length(2);
     expect(latest().blocks[0].rows[0].cells[0].fields[0].value).to.equal('Third');
   });
+  describe('rich cells (v2)', () => {
+    const page = (...cells) => `<main><div><p>Keep</p><div class="hero"><div>${cells.map((cell) => `<div>${cell}</div>`).join('')}</div></div></div></main>`;
+    const writes = () => calls.filter(([action]) => action === 'sendHTML');
+    const cell = (index = 0) => latest().blocks[0].rows[0].cells[index];
+    const setCell = (value) => apply({ type: 'setCellHtml', target: cell().richTarget, value });
+    const open = (...cells) => {
+      live = page(...cells);
+      select();
+    };
+
+    [
+      ['a cell it cannot preserve', '<p><span class="note">a</span></p>', '<p>b</p>', 'READ_ONLY'],
+      ['live-only editor markup', '<p>a</p>', '<p data-prose-index="1">b</p>', 'INVALID_CHANGE'],
+      ['a script', '<p>a</p>', '<script>parent.richProbe = 1</script><p>b</p>', 'INVALID_CHANGE'],
+    ].forEach(([name, current, value, code]) => {
+      it(`refuses ${name} without writing`, async () => {
+        open(current);
+        await expectError(setCell(value), code);
+        expect(writes()).to.have.length(0);
+      });
+    });
+
+    [
+      ['the canonical DA form of a valid value', '<p>a</p>', '<p><strong><em>x</em></strong> <b>y</b></p>', '<p><em><strong>x</strong></em> <strong>y</strong></p>'],
+      ['a cell that only carries live DA markup, guarded by the raw live HTML',
+        '<h2 data-prose-index="4">One<br class="ProseMirror-yjs-selection" style="color: red">two</h2><p>Hi<span class="ProseMirror-yjs-cursor">Ann</span></p>',
+        '<h2>One</h2>', '<h2>One</h2>'],
+    ].forEach(([name, current, value, written]) => {
+      it(`writes ${name}`, async () => {
+        open(current);
+        const raw = live;
+        await setCell(value);
+        expect(writes().map(([, , options]) => options.expected.html)).to.deep.equal([raw]);
+        expect(new DOMParser().parseFromString(live, 'text/html').querySelector('.hero > div > div').innerHTML).to.equal(written);
+      });
+    });
+
+    // [name, sent, the host's reply cell, a newer live cell arriving first, expected received]
+    [
+      ['built from the reply', '<p><em><strong><a href="/g">Go</a></strong></em></p>', null, null,
+        { ok: true, key: '<p><em><strong><a href="/g">Go</a></strong></em></p>' }],
+      ['reading live DA markup in the reply as the same value', '<p><strong>b</strong></p>', '<p data-prose-index="3"><strong>b</strong></p>', null,
+        { ok: true, key: '<p><strong>b</strong></p>' }],
+      ['for the exact reply when a newer live document arrived first', '<p>A</p>', '<p>A</p>', '<p>B from someone else</p>', { ok: true, key: '<p>A</p>' }],
+      ['marking an unreadable reply cell not ok', '<p>A</p>', '<p><font color="red">A</font></p>', null, { ok: false }],
+    ].forEach(([name, sent, replied, newer, received]) => {
+      it(`returns an acknowledgement ${name}`, async () => {
+        open('<p>a</p>', '<p>other</p>');
+        const send = sdk.actions.sendHTML;
+        if (replied) {
+          sdk.actions.sendHTML = async (html, options) => {
+            const reply = await send(html, options);
+            if (newer) actions.receiveLiveDocument({ html: page(newer), selection: { blockIndex: 0 }, editable: true });
+            return { ...reply, html: reply.html.replace(sent, replied) };
+          };
+        }
+        const { richAck } = await setCell(sent);
+        sdk.actions.sendHTML = send;
+        expect(richAck.sentKey).to.equal(sent);
+        expect(richAck.received).to.deep.include(received);
+        if (!received.ok) expect(richAck.received).to.not.have.property('key');
+        if (newer) expect(latest().html).to.include('B from someone else');
+      });
+    });
+
+    it('does not retry or write again after a failed host write', async () => {
+      open('<p>a</p>');
+      resultError = 'STALE_LIVE';
+      await expectError(setCell('<p>b</p>'), 'STALE_LIVE');
+      expect(writes()).to.have.length(1);
+    });
+  });
+
   describe('optional-row change batches', () => {
     const heroRows = (...rows) => rows.map((cells) => `<div>${cells.map((cell) => `<div>${cell}</div>`).join('')}</div>`).join('');
     const heroDiv = `<main><div><p>Keep</p><div class="hero">${heroRows(['<h1>Headline</h1>'], ['align', 'left'])}</div></div></main>`;
