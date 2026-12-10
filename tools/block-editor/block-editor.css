@@ -212,6 +212,53 @@
   cursor: pointer;
 }
 
+.ew-block-field-issues {
+  margin: var(--s2-spacing-75, 4px) 0 0;
+  padding-inline-start: var(--s2-spacing-250, 20px);
+  font-size: var(--s2-component-s-regular-font-size, 14px);
+  overflow-wrap: anywhere;
+}
+
+.ew-block-field-issues [data-severity='error'],
+.ew-block-validation-summary [data-severity='error'] {
+  color: #a32119;
+}
+
+.ew-block-field-issues [data-severity='warning'],
+.ew-block-validation-summary [data-severity='warning'] {
+  color: #795000;
+}
+
+.ew-block-validation-summary {
+  min-width: 0;
+  padding: var(--s2-spacing-150, 12px);
+  border: 1px solid var(--s2-gray-400, #b1b1b1);
+  border-radius: var(--s2-corner-radius-200, 8px);
+  overflow-wrap: anywhere;
+}
+
+.ew-block-validation-summary h4 {
+  margin: 0;
+}
+
+.ew-block-validation-summary ul {
+  margin-block: var(--s2-spacing-100, 8px) 0;
+  padding-inline-start: var(--s2-spacing-250, 20px);
+}
+
+.ew-block-validation-summary button {
+  max-width: 100%;
+  padding: var(--s2-spacing-75, 4px);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
 /* Outranks `.ew-block-list-item input`, which stretches text inputs in list items. */
 .ew-block-choice > input[type='radio'] {
   flex: none;
@@ -268,6 +315,17 @@
   color: var(--s2-gray-800);
   font-family: var(--s2-font-family);
   overflow-wrap: anywhere;
+}
+
+.ew-block-validation-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .ew-block-list-item {
@@ -461,4 +519,9 @@
 .ew-block-empty-state .ew-block-empty {
   color: inherit;
   font-size: 14px;
+}
+
+.ew-block-validation-summary button:focus-visible {
+  outline: 2px solid var(--s2-focus-ring-color, currentColor);
+  outline-offset: 2px;
 }

@@ -1,17 +1,36 @@
 import { normalizeBlockName } from './fields.js';
 
-const SETTINGS = ['type', 'help', 'placeholder', 'default', 'options', 'optional'];
+// required/min/max/severity are validation rules; they stay absent until a valid cell sets them.
+const SETTINGS = ['type', 'help', 'placeholder', 'default', 'options', 'optional', 'required', 'min', 'max', 'severity'];
 // `select` and `radio` only choose how a field with an option list is shown.
-const TYPES = new Set(['text', 'textarea', 'select', 'radio']);
+// `number` only switches validation to numeric syntax and range; it does not change the control.
+const TYPES = new Set(['text', 'textarea', 'select', 'radio', 'number']);
 const SCALARS = new Set(['string', 'number', 'boolean']);
 const FLAGS = new Map([
   ...['true', 'yes', 'y', '1', 'x'].map((value) => [value, true]),
   ...['false', 'no', 'n', '0'].map((value) => [value, false]),
 ]);
+const SEVERITIES = new Set(['error', 'warning']);
+// Plain signed decimals only: Number() alone would also accept hex, binary, octal and exponents.
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
 
+function parseDecimal(text) {
+  const number = typeof text === 'string' && DECIMAL.test(text) ? Number(text) : NaN;
+  return Number.isFinite(number) ? number : null;
+}
+
+// toString() writes very small or large numbers with an exponent, which DECIMAL would later reject.
+const readNumber = (value) => {
+  const normalized = parseDecimal(value)?.toString() ?? '';
+  return !normalized || DECIMAL.test(normalized) ? normalized : value;
+};
 const READERS = {
   type: (value) => (TYPES.has(value.toLowerCase()) ? value.toLowerCase() : ''),
   optional: (value) => FLAGS.get(value.toLowerCase()) ?? '',
+  required: (value) => FLAGS.get(value.toLowerCase()) ?? '',
+  min: readNumber,
+  max: readNumber,
+  severity: (value) => (SEVERITIES.has(value.toLowerCase()) ? value.toLowerCase() : ''),
 };
 
 export const labelKey = (value) => `${value ?? ''}`.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -153,4 +172,40 @@ export function getVariantGroups(rows, name) {
     if (group) groups.set(labelKey(group.name), group);
   }
   return [...groups.values()];
+}
+
+const characters = (n) => `${n} character${n === 1 ? '' : 's'}`;
+
+// Text measures length in code points against whole, non-negative bounds; numbers compare values.
+const MEASURES = {
+  text: {
+    read: (text) => [...text].length,
+    bound: (n) => (Number.isInteger(n) && n >= 0 ? n : null),
+    min: (n) => `Use at least ${characters(n)}.`,
+    max: (n) => `Use ${characters(n)} or fewer.`,
+  },
+  number: {
+    read: (text) => parseDecimal(text.trim()),
+    bound: (n) => n,
+    min: (n, text) => `Use a number greater than or equal to ${text}.`,
+    max: (n, text) => `Use a number less than or equal to ${text}.`,
+  },
+};
+
+/** Bounds with min > max are ignored. Messages never include the value or its length. */
+export function validateValue(value, config) {
+  const issue = (message) => ({ severity: config.severity === 'warning' ? 'warning' : 'error', message });
+  const text = String(value ?? '');
+  if (config.required === true && !text.trim()) return [issue('Required')];
+  if (!text) return [];
+  const measure = config.type === 'number' ? MEASURES.number : MEASURES.text;
+  const size = measure.read(text);
+  if (size === null) return [issue('Enter a number.')];
+  const min = measure.bound(parseDecimal(config.min));
+  const max = measure.bound(parseDecimal(config.max));
+  if (min !== null && max !== null && min > max) return [];
+  return [
+    min !== null && size < min && issue(measure.min(min, config.min)),
+    max !== null && size > max && issue(measure.max(max, config.max)),
+  ].filter(Boolean);
 }

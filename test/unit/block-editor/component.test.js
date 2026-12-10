@@ -16,6 +16,8 @@ const toHtml = (value, attribute = false) => {
   return attribute ? `"${text}"` : text;
 };
 const renderDom = (value) => new DOMParser().parseFromString(toHtml(value), 'text/html');
+// Direct render calls skip Lit's lifecycle, so run willUpdate as Lit would.
+const renderNow = (element) => { element.willUpdate(); return element.render(); };
 
 describe('block editor sidebar workflow', () => {
   let Component;
@@ -203,7 +205,7 @@ describe('block editor sidebar workflow', () => {
       element._renderField(image);
       await flush();
       expect(element._imagePreviewError).to.include('Image download failed: 403');
-      expect(JSON.stringify(element.render())).to.include(element._imagePreviewError);
+      expect(JSON.stringify(renderNow(element))).to.include(element._imagePreviewError);
       expect(JSON.stringify(element._renderField(image))).not.to.include(image.value);
       expect(element._hostError).to.equal('');
     } finally {
@@ -239,11 +241,11 @@ describe('block editor sidebar workflow', () => {
     }
     expect(element._renderAdminSelector('extension.example')).to.equal(nothing);
     element._hostError = 'Connecting to editor…';
-    let rendered = JSON.stringify(element.render());
+    let rendered = JSON.stringify(renderNow(element));
     expect(rendered.indexOf('Admin environment')).to.be.lessThan(rendered.indexOf('Connecting to editor'));
     element._hostError = '';
     element._session.snapshot = null;
-    rendered = JSON.stringify(element.render());
+    rendered = JSON.stringify(renderNow(element));
     expect(rendered.indexOf('Admin environment')).to.be.lessThan(rendered.indexOf('Waiting for a live canvas'));
   });
 
@@ -269,7 +271,7 @@ describe('block editor sidebar workflow', () => {
     element._actions = element._sourceActions;
     sdk.emit({ html: liveHtml, selection: { blockIndex: null } });
     await flush();
-    const rendered = JSON.stringify(element.render());
+    const rendered = JSON.stringify(renderNow(element));
     const illustration = `${window.location.origin}/tools/block-editor/img/no-block-selected.svg`;
     expect(rendered).to.include('No block selected');
     expect(rendered).to.include(`${illustration}#icon`);
@@ -285,8 +287,8 @@ describe('block editor sidebar workflow', () => {
     expect(doc.querySelector('path').getAttribute('fill')).to.equal('currentColor');
     sdk.emit({ html: liveHtml, selection: { blockIndex: 0 } });
     await flush();
-    expect(JSON.stringify(element.render())).not.to.include('No block selected');
-    expect(JSON.stringify(element.render())).not.to.include(illustration);
+    expect(JSON.stringify(renderNow(element))).not.to.include('No block selected');
+    expect(JSON.stringify(renderNow(element))).not.to.include(illustration);
   });
   it('uses extension-local icons for sidebar controls and shared component configuration', async () => {
     const codeBase = `${window.location.origin}/tools/block-editor`;
@@ -297,7 +299,7 @@ describe('block editor sidebar workflow', () => {
       return typeof value === 'string' || typeof value === 'number' ? String(value) : '';
     };
     const rendered = markup([
-      element.render(),
+      renderNow(element),
       element._renderListField({
         key: 'items', label: 'Items',
         items: [{ label: 'Item', value: 'Text', key: 'item', target: fieldTarget }],
@@ -337,7 +339,7 @@ describe('block editor sidebar workflow', () => {
       document.body.append(element);
       await flush();
       expect(element._hostError).to.include('does not support live document subscriptions');
-      expect(JSON.stringify(element.render())).to.include('does not support live document subscriptions');
+      expect(JSON.stringify(renderNow(element))).to.include('does not support live document subscriptions');
     } finally { sdk.capabilities.liveDocument = original; }
   });
   it('connects via live subscription and displays live values without getSelection', async () => {
@@ -351,10 +353,10 @@ describe('block editor sidebar workflow', () => {
     expect(element._session.snapshot.documentId).to.equal('/org/site/page.html');
     expect(element._actions.describeBlock).to.be.a('function');
     expect(element._itemTable.rows[0].cells[0].fields[0].value).to.equal('Hello');
-    expect(JSON.stringify(element.render())).not.to.include('Block values follow the live canvas');
-    expect(JSON.stringify(element.render())).not.to.include('Sidebar edits save through');
-    expect(JSON.stringify(element.render())).not.to.include('Reload saved document / discard drafts');
-    expect(JSON.stringify(element.render())).not.to.include('Reload the canvas');
+    expect(JSON.stringify(renderNow(element))).not.to.include('Block values follow the live canvas');
+    expect(JSON.stringify(renderNow(element))).not.to.include('Sidebar edits save through');
+    expect(JSON.stringify(renderNow(element))).not.to.include('Reload saved document / discard drafts');
+    expect(JSON.stringify(renderNow(element))).not.to.include('Reload the canvas');
     sdk.emit({ html: liveHtml.replace('Hello', 'Caret update'), selection: { blockIndex: 0 } });
     expect(element._itemTable.rows[0].cells[0].fields[0].value).to.equal('Caret update');
   });
@@ -387,11 +389,11 @@ describe('block editor sidebar workflow', () => {
     await element._commitLink({ ...current, href: '/old' }, '/new');
     expect(calls[0][1].changes[0]).to.deep.equal({ type: 'setText', target: fieldTarget, value: 'Updated' });
     expect(calls[1][1].changes[0]).to.deep.equal({ type: 'setLink', target: fieldTarget, href: '/new' });
-    expect(JSON.stringify(element.render())).not.to.include('Saved to DA');
+    expect(JSON.stringify(renderNow(element))).not.to.include('Saved to DA');
   });
   it('does not render saving text while a document operation is pending', () => {
     element._documentBusy = true;
-    expect(JSON.stringify(element.render())).not.to.include('Reading or saving document');
+    expect(JSON.stringify(renderNow(element))).not.to.include('Reading or saving document');
   });
   it('makes identical blur a no-op and read-only fields non-editable', async () => {
     await element._commitText(element._fields[0], 'Hello');
@@ -622,7 +624,7 @@ describe('block editor sidebar workflow', () => {
       expect(calls[0][1].revision).to.equal(2);
       expect(element._fieldError).to.include('STALE_REVISION');
       expect(element._session.value(element._fields[0], 'value')).to.equal('Typing');
-      const rendered = JSON.stringify(element.render());
+      const rendered = JSON.stringify(renderNow(element));
       expect(rendered).to.include('>Discard changes</button>');
       expect(rendered).not.to.include('Retry loading library');
       element._discardDrafts();
@@ -639,7 +641,7 @@ describe('block editor sidebar workflow', () => {
         sdk.actions.applyChanges = async () => { throw Object.assign(new Error('Out of sync'), { code }); };
         await element._run('applyChanges', {});
         expect(element._session.drafts.size).to.equal(0);
-        const rendered = JSON.stringify(element.render());
+        const rendered = JSON.stringify(renderNow(element));
         expect(rendered).to.include('>Discard changes</button>');
         expect(rendered).not.to.include('Retry loading library');
         element._discardDrafts();
@@ -658,7 +660,7 @@ describe('block editor sidebar workflow', () => {
     };
     try {
       await element._run('applyChanges', {});
-      const rendered = JSON.stringify(element.render());
+      const rendered = JSON.stringify(renderNow(element));
       expect(element._hasBlock).to.equal(false);
       expect(rendered).to.include('>Discard changes</button>');
       expect(rendered).not.to.include('Retry loading library');
@@ -675,10 +677,10 @@ describe('block editor sidebar workflow', () => {
     };
     try {
       await element._run('applyChanges', {});
-      expect(JSON.stringify(element.render())).not.to.include('Retry loading library');
+      expect(JSON.stringify(renderNow(element))).not.to.include('Retry loading library');
       element._libraryError = 'Unable to load block library';
       await element._run('applyChanges', {});
-      const rendered = JSON.stringify(element.render());
+      const rendered = JSON.stringify(renderNow(element));
       expect(rendered).to.include('Unable to load block library');
       expect(rendered).to.include('Retry loading library');
       expect(element._libraryError).to.equal('Unable to load block library');
@@ -851,7 +853,7 @@ describe('block editor sidebar workflow', () => {
     element.remove();
     document.body.append(element);
     await flush();
-    expect(JSON.stringify(element.render())).to.include('Waiting for a live canvas document');
+    expect(JSON.stringify(renderNow(element))).to.include('Waiting for a live canvas document');
   });
   it('keeps valid templates usable, logs failures only to console, and retries without changing the document', async () => {
     let recovered = false;
@@ -901,7 +903,7 @@ describe('block editor sidebar workflow', () => {
       expect(element._fieldError).to.equal('');
       expect(element._variantOptions).to.deep.equal([{ value: 'left', label: 'Left' }]);
       expect(element._multiTemplateRow.textContent).to.equal('Original');
-      const rendered = JSON.stringify(element.render());
+      const rendered = JSON.stringify(renderNow(element));
       expect(rendered).not.to.include('Some block templates could not be loaded');
       expect(rendered).not.to.include('404');
       expect(rendered).not.to.include('Retry loading library');
@@ -915,7 +917,7 @@ describe('block editor sidebar workflow', () => {
       expect(element._libraryError).to.include('template for embed is unavailable');
       expect(element._fieldError).to.equal('');
       expect(element._generateFieldsContext).to.equal(null);
-      expect(JSON.stringify(element.render())).to.include('Retry loading library');
+      expect(JSON.stringify(renderNow(element))).to.include('Retry loading library');
       recovered = true;
       await element._onRefreshLibrary();
       expect((await library.loadBlockLibrary('org', 'site')).warnings).to.deep.equal([]);
@@ -978,6 +980,26 @@ describe('block editor sidebar workflow', () => {
       element._actions.receiveLiveDocument({ html: heroHtml, selection: { blockIndex: 0 } });
       await element._reloadLibrary();
     };
+
+    it('validates model fields, including attribute values, at their severity', async () => {
+      response = () => Response.json([{
+        ...model[0],
+        fields: [
+          { component: 'text', name: 'alt', label: 'Alt', required: true, ew: { selector: 'img[alt]' } },
+          {
+            component: 'text', name: 'title', label: 'Title', validation: { maxLength: 3 }, ew: { selector: 'h1', severity: 'warning' },
+          },
+        ],
+      }]);
+      await selectHero();
+      expect(element.validation.issues).to.deep.equal([
+        { field: 'Alt', severity: 'error', message: 'Required' },
+        { field: 'Title', severity: 'warning', message: 'Use 3 characters or fewer.' },
+      ]);
+      const [alt] = element._fields;
+      element._draftValue(alt, 'A cup', true);
+      expect(element.validation.issues.map(({ field }) => field)).to.deep.equal(['Title']);
+    });
 
     it('offers Add for a missing optional field and sends its plan against the selected block', async () => {
       response = () => Response.json([{
@@ -1413,7 +1435,7 @@ describe('block editor sidebar workflow', () => {
       expect(element._fieldDefinitions).to.deep.equal([]);
       expect(element._libraryError).to.equal('');
       expect(element._generateFieldsContext).to.equal(null);
-      expect(JSON.stringify(element.render())).not.to.include('Generate fields');
+      expect(JSON.stringify(renderNow(element))).not.to.include('Generate fields');
     });
     it('does not use incompatible IGNORE-only templates for fields or insertion', async () => {
       window.fetch = async (url) => {
@@ -1623,6 +1645,7 @@ describe('block editor sidebar workflow', () => {
       }));
       element._blockOptions = processBlockOptions(options);
       element._fieldSchema = new Map(schema);
+      element.willUpdate();
       return element._fields.map((current) => ({ field: current, doc: renderDom(element._renderField(current)) }));
     };
     const control = ({ field: current, doc }) => doc.getElementById(`ew-block-field-${current.key}`);
@@ -1854,6 +1877,109 @@ describe('block editor sidebar workflow', () => {
         expect(calls).to.have.length(0);
       });
     });
+
+    describe('validation', () => {
+      const issues = ({ doc }) => [...doc.querySelectorAll('.ew-block-field-issues li')]
+        .map((item) => item.textContent.trim());
+
+      it('shows issues under ruled controls, marks only errors invalid and lists them in the summary', () => {
+        const rendered = show([{ label: 'Title' }, { label: 'Note', value: 'Too long' }, { label: 'Plain' }], [
+          entry('Title', { required: true, help: 'Help' }),
+          entry('Note', { max: '3', severity: 'warning' }),
+          entry('Plain', { severity: 'warning' }),
+        ]);
+        expect(rendered.map(issues)).to.deep.equal([['Required'], ['Warning: Use 3 characters or fewer.'], []]);
+        expect(rendered.map((current) => control(current).getAttribute('aria-invalid'))).to.deep.equal(['true', '', '']);
+        const id = `ew-block-field-${rendered[0].field.key}`;
+        expect(control(rendered[0]).getAttribute('aria-describedby')).to.equal(`${id}-help ${id}-issues`);
+        const summary = renderDom(element._renderValidationSummary());
+        expect(summary.querySelector('[role="status"]').textContent.trim()).to.equal('1 error, 1 warning');
+        expect([...summary.querySelectorAll('section button')].map((button) => button.textContent.trim()))
+          .to.deep.equal(['Title: Required', 'Note: Warning: Use 3 characters or fewer.']);
+      });
+
+      it('validates editable list items and required empty lists and images, skipping read-only fields', () => {
+        show([
+          { label: 'Links', type: 'list', items: [{ value: 'ok' }, { value: 'long' }, { value: 'long', readOnly: true }] },
+          { label: 'Empty', type: 'list', items: [] },
+          { label: 'Image', type: 'image', value: '' },
+          { label: 'Locked', value: '', readOnly: true },
+        ], [entry('Links', { max: '3' }), ...['Empty', 'Image', 'Locked'].map((label) => entry(label, { required: true }))]);
+        const required = { severity: 'error', message: 'Required' };
+        expect(element.validation.issues).to.deep.equal([
+          {
+            field: 'Links', listItemIndex: 1, severity: 'error', message: 'Use 3 characters or fewer.',
+          },
+          { field: 'Empty', ...required },
+          { field: 'Image', ...required },
+        ]);
+      });
+
+      it('validates option-backed list items as text, like a single option field', () => {
+        show([{ label: 'Colors', type: 'list', items: [{ value: 'red' }] }], [
+          entry('Colors', { options: 'Color', type: 'number', min: '2' })]);
+        expect(element.validation).to.deep.include({ valid: true, issues: [] });
+      });
+
+      it('revalidates the draft while typing, requesting updates only for ruled fields', () => {
+        const [title, plain] = show([{ label: 'Title', value: 'Hi' }, { label: 'Plain', value: 'Hi' }], [
+          entry('Title', { required: true })]);
+        let updates = 0;
+        element.requestUpdate = () => { updates += 1; };
+        const type = ({ field: current }, value) => element._draftValue(
+          current,
+          value,
+          element._fieldValidation(current.key).configured,
+        );
+        [[title, ''], [title, ''], [plain, '']].forEach(([current, value]) => type(current, value));
+        expect(updates).to.equal(1);
+        expect(element.validation.issues).to.deep.equal([{ field: 'Title', severity: 'error', message: 'Required' }]);
+      });
+
+      it('emits ew-block-validation only when the result changes, then once when the block is deselected', () => {
+        const received = [];
+        element.addEventListener('ew-block-validation', ({ detail }) => received.push(detail));
+        const update = () => element.updated(new Map());
+        const [title] = show([{ label: 'Title' }], [entry('Title', { required: true })]);
+        update();
+        update();
+        ['x', 'xy'].forEach((value) => { element._session.draft(title.field, 'value', value); update(); });
+        sdk.callback({ ...snapshot(3), selectedBlock: null });
+        update();
+        update();
+        expect(received).to.deep.equal([
+          {
+            block: 'Cards', variant: '', documentId: 'doc', target: blockTarget, valid: false,
+            issues: [{ field: 'Title', severity: 'error', message: 'Required' }],
+          },
+          {
+            block: 'Cards', variant: '', documentId: 'doc', target: blockTarget, valid: true, issues: [],
+          },
+          {
+            block: '', variant: '', documentId: 'doc', target: null, valid: true, issues: [],
+          },
+        ]);
+      });
+
+      it('opens a collapsed item and focuses its control from a summary entry', async () => {
+        const rows = ['Hi', ''].map((value, rowIndex) => ({
+          cells: [{ fields: [{ ...field, value, target: { ...fieldTarget, rowIndex } }] }],
+        }));
+        sdk.callback({ ...snapshot(2), blocks: [{ ...block, rows }] });
+        element._isMulti = true;
+        element._fieldDefinitions = [{ ...element._fieldDefinitions[0], multi: true }];
+        element._fieldSchema = new Map([entry('Title', { required: true })]);
+        const mount = () => element.shadowRoot
+          .replaceChildren(...document.importNode(renderDom(renderNow(element)).body, true).childNodes);
+        Object.defineProperty(element, 'updateComplete', { get: () => Promise.resolve().then(mount) });
+        mount();
+        const [issue] = element._readValidation().issues;
+        const id = `ew-block-field-${issue.key}`;
+        expect([issue.itemIndex, element.shadowRoot.getElementById(id)]).to.deep.equal([1, null]);
+        await element._focusValidationIssue(issue);
+        expect(element.shadowRoot.activeElement?.id).to.equal(id);
+      });
+    });
   });
 
   describe('variant groups', () => {
@@ -2062,7 +2188,7 @@ describe('block editor sidebar workflow', () => {
     const requests = () => calls.filter(([action]) => action === 'applyChanges').map(([, request]) => request.changes);
     const act = (index, action, context = element._rowContext()) => element._onRowAction(index, action, context);
     const view = () => renderDom(element._renderFields());
-    const mount = () => element.shadowRoot.replaceChildren(...document.importNode(renderDom(element.render()).body, true).childNodes);
+    const mount = () => element.shadowRoot.replaceChildren(...document.importNode(renderDom(renderNow(element)).body, true).childNodes);
 
     beforeEach(async () => {
       ({ describeBlock } = await import('../../../tools/block-editor/document.js'));

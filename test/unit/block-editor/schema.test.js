@@ -1,6 +1,7 @@
 import { expect } from '@esm-bundle/chai';
 import {
   resolveFieldSchema, splitTokens, tokenKeys, hasToken, sameTokens, replaceTokens, isVariantGroupRow, getVariantGroups,
+  validateValue,
 } from '../../../tools/block-editor/schema.js';
 
 const settings = (overrides = {}) => ({
@@ -35,7 +36,7 @@ describe('block editor field settings', () => {
       { block: 'all', field: 'Title', type: 'textarea' },
       { block: 'Hero', field: 'Title', type: 'boolean', help: 'Still applies' },
     ], 'Hero', '').get('title')).to.deep.equal(settings({ type: 'textarea', help: 'Still applies' }));
-    expect(resolveFieldSchema([{ block: 'Hero', field: 'Title', type: 'number' }], 'Hero', '').get('title').type)
+    expect(resolveFieldSchema([{ block: 'Hero', field: 'Title', type: 'date' }], 'Hero', '').get('title').type)
       .to.equal('');
   });
 
@@ -203,5 +204,70 @@ describe('block editor field settings: optional', () => {
     expect(optional(rows(['hero', 'no'], ['hero', 'x', 'dark']), 'dark').optional).to.equal(true);
     expect(optional(rows(['hero', 'no'], ['all', 'yes'])).optional).to.equal(false);
     expect(optional(rows(['hero', 'no'], ['all', 'yes', 'dark']), 'dark').optional).to.equal(true);
+  });
+});
+
+describe('block editor field validation', () => {
+  const rules = (rows) => {
+    const entry = resolveFieldSchema(rows, 'Hero', 'dark').get('title');
+    return Object.fromEntries(['required', 'min', 'max', 'severity'].filter((key) => key in entry)
+      .map((key) => [key, entry[key]]));
+  };
+
+  it('reads rule columns, keeping valid values and inheriting through blank or invalid cells', () => {
+    expect(rules([{ block: 'Hero', field: 'Title' }])).to.deep.equal({});
+    expect(rules([
+      {
+        block: 'all', field: 'Title', Required: ' Yes ', MIN: '+05', max: 7, severity: ' Warning ',
+      },
+      {
+        block: 'Hero', field: 'Title', required: 'maybe', min: '1e3', max: '0x10', severity: 'fatal',
+      },
+    ])).to.deep.equal({
+      required: true, min: '5', max: '7', severity: 'warning',
+    });
+    expect(rules([
+      { block: 'all', field: 'Title', required: 'x', max: '9' },
+      {
+        block: 'Hero', variant: 'dark', field: 'Title', required: 'no', min: '-.5', max: '0',
+      },
+    ])).to.deep.equal({ required: false, min: '-0.5', max: '0' });
+    expect(resolveFieldSchema([{ block: 'Hero', field: 'Title', type: 'Number' }], 'Hero', '').get('title').type)
+      .to.equal('number');
+  });
+
+  it('keeps tiny and huge decimal bounds enforceable', () => {
+    const settings = resolveFieldSchema([
+      { block: 'Hero', field: 'Count', type: 'number', min: '0.0000001', max: '1000000000000000000000' },
+    ], 'Hero', '').get('count');
+    expect(settings).to.include({ min: '0.0000001', max: '1000000000000000000000' });
+    expect(validateValue('0', settings).map(({ message }) => message))
+      .to.deep.equal(['Use a number greater than or equal to 0.0000001.']);
+    expect(validateValue('2000000000000000000000', settings)).to.have.length(1);
+  });
+
+  it('validates required, length and numeric rules in order with the configured severity', () => {
+    const cases = [
+      ['', {}, []],
+      ['  ', { required: true }, ['Required']],
+      ['', { required: false, min: '3' }, []],
+      ['ab', { min: '3', max: '5' }, ['Use at least 3 characters.']],
+      ['😀', { min: '1', max: '1' }, []],
+      ['abcdef', { max: '1' }, ['Use 1 character or fewer.']],
+      ['abc', { min: '1.5', max: '-1' }, []],
+      ['abc', { min: '5', max: '2' }, []],
+      ['12', { min: '5' }, ['Use at least 5 characters.']],
+      [' 12 ', { type: 'number', min: '5' }, []],
+      ['4.5', { type: 'number', min: '5', max: '-1' }, []],
+      ['-3', { type: 'number', min: '-2.5' }, ['Use a number greater than or equal to -2.5.']],
+      ['11', { type: 'number', max: '10' }, ['Use a number less than or equal to 10.']],
+      ...['1e3', '0x10', 'Infinity', 'abc', ' '].map((value) => [value, { type: 'number', min: '0' }, ['Enter a number.']]),
+    ];
+    for (const [value, config, messages] of cases) {
+      expect(validateValue(value, config).map(({ message }) => message), JSON.stringify([value, config]))
+        .to.deep.equal(messages);
+    }
+    expect(validateValue('', { required: true, severity: 'warning' }))
+      .to.deep.equal([{ severity: 'warning', message: 'Required' }]);
   });
 });

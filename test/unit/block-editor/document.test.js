@@ -315,6 +315,44 @@ describe('block editor live HTML replacement adapter', () => {
     expect(radios).to.include({ optionDisplay: 'radio', optionsKey: 'Sizes', readOnly: false });
   });
 
+  it('maps required, validation and ew.severity to validation rules and rejects invalid ones', () => {
+    select();
+    const field = (extra, ew = {}) => ({
+      component: 'text', name: `f${Math.random().toString(36).slice(2, 8)}`, label: 'F', ...extra, ew: { selector: 'a', ...ew },
+    });
+    const one = (extra, ew) => resolveModelFields(latest(), { id: 'cards', ew: { version: 1 }, fields: [field(extra, ew)] })[0];
+    expect(one({ required: true, validation: { minLength: 2, maxLength: 60 } }, { severity: 'warning' }).schema).to.deep.equal({
+      label: 'F', type: '', help: '', placeholder: '', default: '', required: true, min: '2', max: '60', severity: 'warning',
+    });
+    expect(one({
+      component: 'number', valueType: 'number', validation: { numberMin: -1.5, numberMax: 500 },
+    }).schema).to.include({ type: 'number', min: '-1.5', max: '500' });
+    expect(one({ required: false }).schema).to.equal(undefined);
+    expect([
+      one({ required: 'yes' }),
+      one({}, { severity: 'info' }),
+      one({ validation: { maxLength: 1.5 } }),
+      one({ validation: { minLength: 5, maxLength: 2 } }),
+      one({ validation: { numberMin: 1 } }),
+      one({ validation: { regExp: '^a$' } }),
+      one({ validation: [] }),
+      one({ valueFormat: 'email' }),
+      one({ component: 'number' }, { selector: 'a[href]' }),
+      one({ component: 'number', valueType: 'string' }),
+    ].map(({ error }) => error)).to.deep.equal([
+      'Model required must be true or false.',
+      'Model ew.severity must be "error" or "warning".',
+      'Model validation.minLength and maxLength must be whole numbers of 0 or more.',
+      'Model validation.minLength cannot be greater than maxLength.',
+      'Unsupported model settings: validation.numberMin.',
+      'Unsupported model settings: validation.regExp.',
+      'Model validation must be an object.',
+      'Unsupported model settings: valueFormat.',
+      'The model component and selected content or attribute do not match.',
+      'This model component or valueType is not supported.',
+    ]);
+  });
+
   it('maps description, placeholder and ew.default to field settings and rejects non-scalar values', () => {
     select();
     const fields = resolveModelFields(latest(), {
