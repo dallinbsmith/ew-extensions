@@ -6,6 +6,7 @@ import {
 import { tokenKeys } from './schema.js';
 
 const libraries = new Map();
+const stylesheets = new Map();
 const descriptions = new WeakMap();
 let dependencies;
 
@@ -101,6 +102,26 @@ async function fetchJson(url) {
   return response.json();
 }
 
+async function fetchStylesheet(href) {
+  const response = await fetchLibraryResource(href);
+  if (!response.ok) throw new Error(`Unable to fetch ${href}: ${response.status}`);
+  // The base keeps url() references relative to the stylesheet rather than to the editor.
+  return new CSSStyleSheet({ baseURL: href }).replace(await response.text());
+}
+
+/**
+ * A stylesheet fetched like the library itself, so DA content gets authentication. Each href loads once,
+ * and a failure is kept too, until the library cache resets.
+ */
+export function loadStylesheet(href) {
+  if (stylesheets.has(href)) return stylesheets.get(href);
+  const sheet = fetchStylesheet(href);
+  // A caller may stop listening before it settles; the failure still reaches every caller that awaits it.
+  sheet.catch(() => {});
+  stylesheets.set(href, sheet);
+  return sheet;
+}
+
 async function getBlockVariants(path) {
   const hosted = ['hlx.page', 'hlx.live', 'aem.page', 'aem.live'].some((suffix) => {
     try { return new URL(path).hostname.endsWith(suffix); } catch { return false; }
@@ -109,6 +130,10 @@ async function getBlockVariants(path) {
   if (!response.ok) throw new Error(`Unable to load block template ${path}: ${response.status}`);
   return parseVariants(await response.text(), path);
 }
+
+const emptyLibrary = () => ({
+  ext: null, blocks: [], options: [], editor: [], fields: [], richtext: [],
+});
 
 async function load(org, site) {
   let sources;
@@ -120,7 +145,7 @@ async function load(org, site) {
     const rows = configs.flatMap((config) => config?.library?.data || []);
     const row = rows.find((entry) => entry.title?.trim().toLowerCase() === 'blocks'
       && (!entry.ref || entry.ref === 'main' || libraryConfig.ref === 'local' || entry.ref === libraryConfig.ref));
-    if (!row) return { ext: null, blocks: [], options: [], editor: [], fields: [] };
+    if (!row) return emptyLibrary();
     sources = (row.path || '').split(',').map((path) => {
       const value = path.trim();
       if (!value.startsWith('/')) return value;
@@ -150,11 +175,14 @@ async function load(org, site) {
     options: indexes.flatMap((index) => index.options?.data || []),
     editor: indexes.flatMap((index) => index.editor?.data || []),
     fields: indexes.flatMap((index) => (Array.isArray(index.fields?.data) ? index.fields.data : [])),
+    // Each row keeps the index it came from, which a preview stylesheet must share an origin with.
+    richtext: indexes.flatMap((index, i) => (index.richtext?.data || [])
+      .map((row) => ({ ...row, source: sources[i] }))),
   };
 }
 
 export function loadBlockLibrary(org, site) {
-  if (!org || !site) return Promise.resolve({ ext: null, blocks: [], options: [], editor: [], fields: [] });
+  if (!org || !site) return Promise.resolve(emptyLibrary());
   const key = `${org}/${site}`;
   if (!libraries.has(key)) {
     libraries.set(key, load(org, site).catch((error) => { libraries.delete(key); throw error; }));
@@ -165,7 +193,10 @@ export const loadBlockOptions = async (org, site) => (await loadBlockLibrary(org
 export const isMultiBlock = async (org, site, name) => (
   isMultiBlockConfigured((await loadBlockLibrary(org, site)).editor, name)
 );
-export const resetBlockLibraryCache = () => libraries.clear();
+export const resetBlockLibraryCache = () => {
+  libraries.clear();
+  stylesheets.clear();
+};
 export const resetBlockOptionsCache = resetBlockLibraryCache;
 
 // fieldFit: 3 fields fit, 2 fields built, 1 fields metadata broken, 0 no fields metadata.
