@@ -1,6 +1,7 @@
 import { expect } from '@esm-bundle/chai';
 import { executeServerCommand, sendKeys } from '@web/test-runner-commands';
 import { storeCell } from '../fixtures/rich/da-store.js';
+import { TYPES } from '../fixtures/link-types.js';
 
 const MOD = navigator.platform.includes('Mac') ? 'Meta' : 'Control';
 let frame;
@@ -74,9 +75,21 @@ const select = async (el, needle, { collapse } = {}) => {
 };
 const caretAfter = (el, needle) => select(el, needle, { collapse: true });
 
+const control = async (el, name) => (await form(el)).elements.namedItem(name);
+const enter = async (el, name, value) => {
+  const target = await control(el, name);
+  target.value = value;
+  expect(target.value, `${name} offers ${JSON.stringify(value)}`).to.equal(value);
+  const { Event } = frame.contentWindow;
+  target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  await el.updateComplete;
+};
+// The link type goes first because it decides which other controls apply.
 const submit = async (el, values) => {
+  const names = Object.keys(values).sort((a, b) => (b === 'link-type') - (a === 'link-type'));
+  await names.reduce((done, name) => done.then(() => enter(el, name, values[name])), Promise.resolve());
   const target = await form(el);
-  Object.entries(values).forEach(([name, value]) => { target.elements.namedItem(name).value = value; });
   return target.requestSubmit() ?? el.updateComplete;
 };
 
@@ -301,17 +314,17 @@ describe('ew-rich-text v2: toolbar', () => {
 
 describe('ew-rich-text v2: links and buttons', () => {
   it('refuses an unsafe link, then creates, updates and removes a link as a whole', async () => {
-    const el = await mount('<p>Hello world</p>');
+    const el = await mount('<p>Hello world</p>', { site: { ...boot.site, linkTypes: TYPES } });
     await select(el, 'world');
     await click(el, 'Link');
     await submit(el, { href: 'javascript:alert(1)' });
     expect(el.shadowRoot.querySelector('[role=alert]')?.textContent.trim()).to.not.equal('');
     expect(el.events).to.deep.equal([]);
-    await submit(el, { href: 'https://x.test/' });
+    await submit(el, { 'link-type': 'external', href: 'https://x.test/' });
     await caretAfter(el, 'wo');
     await click(el, 'Link');
-    expect((await form(el)).elements.namedItem('href').value).to.equal('https://x.test/');
-    await submit(el, { href: '/y' });
+    expect((await form(el)).elements.namedItem('href').value).to.equal('x.test/');
+    await submit(el, { 'link-type': 'internal', href: '/y' });
     await removeLinkAt(el, 'wo');
     expect(el.events).to.deep.equal(['<p>Hello <a href="https://x.test/">world</a></p>', '<p>Hello <a href="/y">world</a></p>', '<p>Hello world</p>']);
   });
@@ -378,25 +391,236 @@ describe('ew-rich-text v2: links and buttons', () => {
     const variants = async (needle, opener) => {
       await caretAfter(el, needle);
       await click(el, opener);
-      return [...(await form(el)).querySelectorAll('.ew-rich-text-segments label')]
-        .map((label) => [label.querySelector('input').value, label.textContent.trim()]);
+      return [...(await control(el, 'variant')).options].map((option) => [option.value, option.textContent.trim()]);
     };
-    expect(await variants('G', 'Add button')).to.deep.equal([['em strong', 'Glass']]);
+    const added = await variants('G', 'Add button');
+    expect(added.map(([value]) => value)).to.have.members(['', 'em strong']);
+    expect(added).to.deep.include.members([['', 'Text link'], ['em strong', 'Glass']]);
     button(el, 'Cancel').click();
     await el.updateComplete;
-    expect(await variants('H', 'Edit button')).to.deep.equal([['em strong', 'Glass'], ['strong', 'Current style']]);
+    const edited = await variants('H', 'Edit button');
+    expect(edited.map(([value]) => value)).to.have.members(['', 'em strong', 'strong']);
+    expect((await control(el, 'variant')).value).to.equal('strong');
   });
 
   [
     [['buttons'], '<p><strong><a href="/g">Go</a></strong></p>', '<p>Go</p>'],
     [['link'], '<p><em><strong><a href="/g">Go</a></strong></em></p>', '<p>Go</p>'],
     [['link', 'em'], '<p><em><strong><a href="/g">Go</a></strong></em></p>', '<p><em>Go</em></p>'],
+    [['link', 'lists'], '<ul><li><strong><a href="/g">Go</a></strong></li></ul>', '<ul><li>Go</li></ul>'],
   ].forEach(([marks, html, expected]) => {
     it(`removes a button's link in a ${marks.join('+')} field, dropping decorators it does not allow`, async () => {
       const el = await mount(html, { settings: { marks } });
       await removeLinkAt(el, 'G');
       expect(el.events).to.deep.equal([expected]);
     });
+  });
+});
+
+// A-12: the link dialog and the button dialog share the site's link types with the sidebar.
+describe('ew-rich-text v2: link types, hash and button style', () => {
+  const typed = (extra = {}) => ({ ...boot.site, linkTypes: TYPES, ...extra });
+  const mountTyped = (html, options = {}) => mount(html, { site: typed(), ...options });
+  const selectable = async (el) => [...(await control(el, 'variant'))?.options ?? []]
+    .filter((option) => !option.disabled && option.value).map((option) => option.value);
+  const alerts = (el) => [...el.shadowRoot.querySelectorAll('[role=alert]')];
+  const expectErrorOn = async (el, name) => {
+    const invalid = await control(el, name);
+    const [alert, ...more] = alerts(el);
+    expect([invalid.getAttribute('aria-invalid'), more.length, alert.textContent.trim() !== ''], name)
+      .to.deep.equal(['true', 0, true]);
+    if (name !== 'label') expect(invalid.getAttribute('aria-describedby')).to.include(alert.id);
+  };
+  const openLink = async (el, needle) => {
+    await select(el, needle);
+    await click(el, 'Link');
+    return form(el);
+  };
+
+  it('stores the URL as typed when the site sets no link types', async () => {
+    const el = await mount('<p>Hello <a href="/old#top">world</a></p>');
+    await openLink(el, 'world');
+    await submit(el, { href: 'mailto:a@example.com' });
+    expect(el.events).to.deep.equal(['<p>Hello <a href="mailto:a@example.com">world</a></p>']);
+  });
+
+  it('replaces a link no type matches once the destination changes', async () => {
+    const el = await mountTyped('<p>Hello <a href="http://x.test/old">world</a></p>');
+    await openLink(el, 'world');
+    await submit(el, { 'link-type': 'external', href: 'x.test/new' });
+    expect(el.events).to.deep.equal(['<p>Hello <a href="https://x.test/new">world</a></p>']);
+  });
+
+  it('opens a stored link as its type, destination and hash', async () => {
+    const el = await mountTyped('<p><a href="/docs?x=1#top">Link</a></p>');
+    await caretAfter(el, 'Li');
+    await click(el, 'Link');
+    const read = [(await control(el, 'link-type')).value, (await control(el, 'href')).value, (await control(el, 'hash')).value];
+    expect(read).to.deep.equal(['internal', 'docs?x=1', 'top']);
+  });
+
+  it('applies a link type, destination and hash as one href', async () => {
+    const el = await mountTyped('<p>Hello world</p>');
+    await openLink(el, 'world');
+    await submit(el, { 'link-type': 'external', href: 'https://x.test/a', hash: 'sec' });
+    expect(el.events).to.deep.equal(['<p>Hello <a href="https://x.test/a#sec">world</a></p>']);
+  });
+
+  it('applies /docs#top typed into the destination one character per input event', async () => {
+    const el = await mountTyped('<p>Hello world</p>');
+    await openLink(el, 'world');
+    await enter(el, 'link-type', 'internal');
+    const { Event } = frame.contentWindow;
+    const destination = await control(el, 'href');
+    for (const key of '/docs#top') {
+      destination.value += key;
+      destination.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      await el.updateComplete;
+      expect(alerts(el), `after typing ${destination.value}`).to.have.length(0);
+    }
+    expect((await control(el, 'href')).value).to.equal('/docs#top');
+    await (await form(el)).requestSubmit();
+    await el.updateComplete;
+    expect([alerts(el).length, el.events]).to.deep.equal([0, ['<p>Hello <a href="/docs#top">world</a></p>']]);
+  });
+
+  it('refuses unsafe or invalid destinations, keeping the draft and linking the error to it', async () => {
+    const el = await mountTyped('<p>Hello world</p>');
+    await openLink(el, 'world');
+    for (const [type, href] of [['internal', 'javascript:alert(1)'], ['internal', 'a b']]) {
+      await submit(el, { 'link-type': type, href });
+      await expectErrorOn(el, 'href');
+      expect([(await control(el, 'link-type')).value, (await control(el, 'href')).value]).to.deep.equal([type, href]);
+    }
+    expect(el.events).to.deep.equal([]);
+  });
+
+  it('puts a hash error on the hash and clears it once corrected', async () => {
+    const el = await mountTyped('<p>Hello world</p>');
+    await openLink(el, 'world');
+    await submit(el, { 'link-type': 'internal', href: '/docs', hash: 'a b' });
+    await expectErrorOn(el, 'hash');
+    await submit(el, { href: '/docs#one', hash: 'two' });
+    await expectErrorOn(el, 'hash');
+    expect(el.events).to.deep.equal([]);
+    await submit(el, { href: '/docs', hash: 'two' });
+    expect(alerts(el)).to.have.length(0);
+    expect(el.events).to.deep.equal(['<p>Hello <a href="/docs#two">world</a></p>']);
+  });
+
+  it('gives a missing button label its own error and keeps the rest of the draft', async () => {
+    const el = await mountTyped('<p>Intro</p>');
+    await caretAfter(el, 'Intro');
+    await click(el, 'Add button');
+    await submit(el, { 'link-type': 'internal', label: '', href: '/g' });
+    await expectErrorOn(el, 'label');
+    expect((await control(el, 'href')).value).to.equal('/g');
+    expect(el.events).to.deep.equal([]);
+    await submit(el, { label: 'Go' });
+    expect([el.events.length, alerts(el).length]).to.deep.equal([1, 0]);
+  });
+
+  it('refuses an unsafe destination from Add button and Edit button with a valid label, keeping the draft', async () => {
+    for (const [opener, html, needle, label] of [
+      ['Add button', '<p>Intro</p>', 'Intro', 'Go'],
+      ['Edit button', '<p><strong><a href="/g" title="T">Go now</a></strong></p>', 'Go', 'Start'],
+    ]) {
+      const el = await mountTyped(html);
+      await caretAfter(el, needle);
+      await click(el, opener);
+      await submit(el, { label, 'link-type': 'external', href: 'javascript:alert(1)' });
+      await expectErrorOn(el, 'href');
+      expect([(await control(el, 'href')).value, (await control(el, 'label')).value]).to.deep.equal(['javascript:alert(1)', label]);
+      expect(el.events).to.deep.equal([]);
+      await submit(el, { 'link-type': 'internal', href: '/ok' });
+      expect(el.events[0], opener).to.include('href="/ok"');
+    }
+  });
+
+  it('refuses unsafe hrefs in every link helper, at write time', async () => {
+    const links = await import('../../../../tools/block-editor/rich/links.js');
+    const rich = await import('../fixtures/rich/helpers.js');
+    const hrefs = (tr) => {
+      const found = [];
+      tr.doc.descendants((node) => node.marks.forEach((mark) => { if (mark.type.name === 'link') found.push(mark.attrs.href); }));
+      return found;
+    };
+    const helpers = [
+      ['setLink on a selection', () => rich.state('<p>Hello world</p>', { select: 'world' }), (s, href) => links.setLink(s, href)],
+      ['setLink on a link', () => rich.state('<p><a href="/old">Go</a></p>', { select: 'Go' }), (s, href) => links.setLink(s, href)],
+      ['addButton', () => rich.state('<p>Intro</p>', { select: 'Intro' }), (s, href) => links.addButton(s, 'Go', href, 'strong')],
+      ['editButton', () => rich.state('<p><strong><a href="/g">Go</a></strong></p>', { select: 'Go' }),
+        (s, href) => links.editButton(s, 'Go', href, 'strong')],
+    ];
+    helpers.forEach(([name, make, apply]) => {
+      expect(hrefs(apply(make(), '/ok')), name).to.include('/ok');
+      ['JaVaScRiPt:alert(1)', 'data:text/html,x', 'https://u@x.test/', '/a\u007fb'].forEach((href) => {
+        const tr = apply(make(), href);
+        expect(!tr || !hrefs(tr).includes(href), `${name} ${JSON.stringify(href)}`).to.equal(true);
+      });
+    });
+  });
+
+  it('turns a sole plain link into a button from the Link dialog in one undo step', async () => {
+    const before = '<p>Intro</p><p><a href="/g" title="T">Go</a></p>';
+    const el = await mountTyped(before);
+    await openLink(el, 'Go');
+    expect((await control(el, 'variant')).value).to.equal('');
+    await submit(el, { variant: 'em strong' });
+    expect(el.events).to.deep.equal(['<p>Intro</p><p><em><strong><a href="/g" title="T">Go</a></strong></em></p>']);
+    await click(el, 'Undo');
+    expect(el.events).to.deep.equal([el.events[0], before]);
+  });
+
+  it('turns a button back into a text link from Link or Edit button, keeping the link and its title', async () => {
+    for (const opener of ['Link', 'Edit button']) {
+      const el = await mountTyped('<p><strong><a href="/g" title="T">Go now</a></strong></p>');
+      await caretAfter(el, 'Go');
+      await click(el, opener);
+      expect((await control(el, 'variant')).value).to.equal('strong');
+      await submit(el, { variant: '' });
+      expect(el.events, opener).to.deep.equal(['<p><a href="/g" title="T">Go now</a></p>']);
+    }
+  });
+
+  it('offers no new button style for a link that is not a whole paragraph or without the buttons capability', async () => {
+    for (const [html, options] of [
+      ['<p>See <a href="/c">Cee</a> now</p>', {}],
+      ['<p>See <strong><a href="/c">Cee</a></strong> now</p>', {}],
+      ['<ul><li><a href="/c">Cee</a></li></ul>', {}],
+      ['<p><a href="/c">Cee</a></p>', { settings: { marks: ['link'] } }],
+    ]) {
+      const el = await mountTyped(html, options);
+      await openLink(el, 'Cee');
+      expect(await selectable(el), html).to.deep.equal([]);
+      await submit(el, { 'link-type': 'internal', href: '/d' });
+      expect(el.events, html).to.deep.equal([html.replace('/c', '/d')]);
+    }
+  });
+
+  it('shows the style of one run in a row of buttons, changes only that run and does not offer Text link there', async () => {
+    const el = await mountTyped('<p><strong><a href="/a">Ay</a></strong> <em><a href="/b">Bee</a></em></p>');
+    await openLink(el, 'Bee');
+    const variant = await control(el, 'variant');
+    expect(variant.value).to.equal('em');
+    expect([...variant.options].find((option) => option.value === '')?.disabled).to.equal(true);
+    expect(await selectable(el)).to.include('strong');
+    await submit(el, { variant: 'strong' });
+    expect(el.events).to.deep.equal(['<p><strong><a href="/a">Ay</a></strong> <strong><a href="/b">Bee</a></strong></p>']);
+  });
+
+  it('can be used from the keyboard: Tab moves between controls and Enter applies', async () => {
+    const el = await mountTyped('<p>Hello world</p>');
+    await openLink(el, 'world');
+    (await control(el, 'link-type')).focus();
+    await sendKeys({ press: 'Tab' });
+    expect((await form(el)).contains(el.shadowRoot.activeElement)).to.equal(true);
+    expect(el.shadowRoot.activeElement).to.not.equal(await control(el, 'link-type'));
+    (await control(el, 'href')).focus();
+    await sendKeys({ type: '/k' });
+    await sendKeys({ press: 'Enter' });
+    await el.updateComplete;
+    expect(el.events).to.deep.equal(['<p>Hello <a href="/k">world</a></p>']);
   });
 });
 

@@ -1,7 +1,7 @@
 import { expect } from '@esm-bundle/chai';
 import {
   buildBlockFieldDefinitions, resolveBlockFields, isMultiBlockConfigured,
-  processBlockOptions, EditorSession, sameTarget, blockFieldStructure, resolveFieldOptions,
+  processBlockOptions, EditorSession, linkPair, sameTarget, blockFieldStructure, resolveFieldOptions,
   richProjection,
 } from '../../../tools/block-editor/fields.js';
 import {
@@ -743,5 +743,73 @@ describe('rich text fields (v2)', () => {
         expect(session.edit(latest, 'value', newer ?? live.replace('</p>', '!</p>')).conflict).to.equal(conflict);
       });
     });
+  });
+});
+
+// A-12: a link's href and button style are one draft value, so drafts tell styled siblings apart and a
+// remote change to either is a conflict for a pending link edit.
+describe('link pair drafts against real descriptors', () => {
+  const snap = (revision, ...fields) => {
+    const block = describeBlock({ html: `<table><tr><td>Cards</td></tr><tr><td>${fields.join('')}</td></tr></table>`, index: 10 });
+    return {
+      documentId: 'doc', revision, liveBlockSignature: `block-${revision}`, editable: true, selectedBlock: block.target, blocks: [block],
+    };
+  };
+  const at = (snapshot, fieldIndex = 0) => snapshot.blocks[0].rows[0].cells[0].fields[fieldIndex];
+  const STRONG = '<p><strong><a href="/same">Go</a></strong></p>';
+  const EM = '<p><em><a href="/same">Go</a></em></p>';
+  const PLAIN = '<p><a href="/same">Go</a></p>';
+  let session;
+  beforeEach(() => { session = new EditorSession(); });
+
+  it('rebases a label draft only while siblings that differ only in button style stay in place', () => {
+    [[[STRONG, EM], false], [[EM, STRONG], true]].forEach(([next, conflict]) => {
+      session = new EditorSession();
+      const original = snap(1, STRONG, EM);
+      session.receive(original);
+      session.draft(at(original), 'value', 'Typing');
+      session.receive(snap(2, ...next));
+      expect(session.edit(at(original), 'value', 'Typing').conflict).to.equal(conflict);
+    });
+  });
+
+  it('treats a remote style or href change as a conflict for a pending link edit, but not for the label', () => {
+    [STRONG, '<p><a href="/moved">Go</a></p>'].forEach((remote) => {
+      session = new EditorSession();
+      const original = snap(1, PLAIN);
+      session.receive(original);
+      session.draft(at(original), 'linkValue', linkPair('/same', 'em'));
+      session.draft(at(original), 'value', 'Typing');
+      session.receive(snap(2, remote));
+      expect(session.edit(at(original), 'linkValue', linkPair('/same', 'em')).conflict, remote).to.equal(true);
+      expect(session.edit(at(original), 'value', 'Typing').conflict, remote).to.equal(false);
+    });
+  });
+
+  it('acknowledges its own pair from the exact reply, rebases a look-alike sibling and still sees a later remote change', () => {
+    const original = snap(1, PLAIN, PLAIN);
+    session.receive(original);
+    session.draft(at(original), 'linkValue', linkPair('/same', 'strong'));
+    session.draft(at(original, 1), 'linkValue', linkPair('/same', 'em'));
+    const edit = session.edit(at(original), 'linkValue', linkPair('/same', 'strong'));
+    expect(edit.conflict).to.equal(false);
+    const reply = snap(2, STRONG, PLAIN);
+    session.receive(reply);
+    expect(session.acknowledge(edit, 'linkValue', linkPair('/same', 'strong'), reply)).to.equal(true);
+    expect(session.edit(at(reply), 'linkValue', linkPair('/same', 'strong'))).to.equal(null);
+    const sibling = session.edit(at(original, 1), 'linkValue', linkPair('/same', 'em'));
+    expect([sibling.conflict, sibling.request.revision]).to.deep.equal([false, 2]);
+    session.receive(snap(3, STRONG, STRONG));
+    expect(session.edit(at(original, 1), 'linkValue', linkPair('/same', 'em')).conflict).to.equal(true);
+  });
+
+  it('keeps a link that cannot be a button out of style changes', () => {
+    const original = snap(1, '<h3><a href="/same">Go</a></h3>', PLAIN);
+    session.receive(original);
+    session.draft(at(original), 'linkValue', linkPair('/new', null));
+    session.receive(snap(2, '<h3><strong><a href="/same">Go</a></strong></h3>', PLAIN));
+    const edit = session.edit(at(original), 'linkValue', linkPair('/new', null));
+    expect([edit.conflict, edit.request.revision]).to.deep.equal([false, 2]);
+    expect(at(session.snapshot).linkValue).to.equal(linkPair('/same', null));
   });
 });

@@ -1,6 +1,9 @@
 // Reports canonical cell HTML in `ew-rich-text-change` events; saving is the sidebar's job.
 import { LitElement, html, nothing } from 'da-lit';
-import { safeHref } from './rich-html.js';
+import {
+  changeLink, parseLink, resolveLink, sameDestination,
+} from './rich-html.js';
+import { renderLinkControls } from './link-editor.js';
 import { loadDaDeps } from './rich/da-deps.js';
 import { editorViewProps } from './rich/schema.js';
 import { policyPlugin, uses } from './rich/policy.js';
@@ -10,7 +13,7 @@ import {
 import { readClipboard } from './rich/paste.js';
 import { storageClipboard } from './rich/normalize.js';
 import {
-  addButton, buttonAt, editButton, linkAt, removeLink, setLink,
+  addButton, buttonAt, editButton, linkAt, linkScope, removeLink, setLink,
 } from './rich/links.js';
 
 const sheet = new CSSStyleSheet();
@@ -29,7 +32,6 @@ const icon = (name) => html`<svg aria-hidden="true" viewBox="0 0 20 20"><use hre
 const DECORATOR_ICONS = { strong: 'bold', em: 'italic' };
 const SEPARATOR = html`<span class="ew-rich-text-separator" aria-hidden="true"></span>`;
 
-const LINK_HELP = 'Enter an http(s), mailto or tel link, or a relative link on this site.';
 const LEGACY_NOTICE = 'Some formatting here is not offered in this field. You can keep or remove it, but not extend it.';
 const REFUSED_NOTICE = 'That change was not made: this field does not allow that formatting.';
 const HEADING_STYLES = [1, 2, 3, 4, 5, 6].map((level) => [`h${level}`, { label: `Heading ${level}`, level }]);
@@ -348,15 +350,22 @@ export class EwRichText extends LitElement {
   _openForm(type, opener) {
     const { state } = this._view;
     const button = type === 'edit-button' ? buttonAt(state) : null;
-    const link = type === 'button' ? null : button?.link ?? linkAt(state)?.link;
+    const scope = type === 'link' ? linkScope(state) : null;
+    const link = type === 'button' ? null : button?.link ?? scope?.link ?? linkAt(state)?.link;
+    const parsed = parseLink(link?.attrs.href ?? '', this._site.linkTypes);
+    const initialStyle = type === 'button'
+      ? (this._site.buttons.find(({ marks }) => this._policy.allowed.has(`buttons ${marks}`))?.marks ?? '')
+      : (button?.variant ?? scope?.variant ?? '');
     this._form = {
       type: type === 'link' ? 'link' : 'button',
       edit: !!button,
-      href: link?.attrs.href ?? '',
       label: button?.label ?? '',
-      variant: button?.variant ?? this._site.buttons[0].marks,
+      value: { ...parsed, style: initialStyle },
+      initial: { type: parsed.type, destination: parsed.destination, hash: parsed.hash, style: initialStyle },
+      canStyle: type !== 'link' || !!scope?.canStyle,
+      textLinkBlocked: type === 'link' ? (scope?.textLinkBlocked ?? '') : '',
     };
-    this._formError = '';
+    this._formError = null;
     this._formOpener = opener;
     this._focusForm = true;
     this.requestUpdate();
@@ -365,7 +374,7 @@ export class EwRichText extends LitElement {
   // Escape returns focus to the toolbar button that opened the panel; otherwise focus goes to the text.
   _closeForm(toOpener = false) {
     this._form = null;
-    this._formError = '';
+    this._formError = null;
     if (toOpener) {
       this._tool = this._formOpener;
       this._focusTool = true;
@@ -382,26 +391,60 @@ export class EwRichText extends LitElement {
     this._closeForm(true);
   }
 
+  _changeForm(property, next) {
+    const { value, initial } = this._form;
+    const changed = changeLink(value, property, next, this._site.linkTypes);
+    const updated = { ...changed, legacy: value.legacy && sameDestination(changed, initial) };
+    this._form = { ...this._form, value: updated };
+    // A label error stays until the label changes.
+    if (this._formError && this._formError.field !== 'label') {
+      const check = this._validateLink(updated);
+      this._formError = check.ok ? null : check;
+    }
+    this.requestUpdate();
+  }
+
+  _changeLabel(event) {
+    const label = event.target.value;
+    this._form = { ...this._form, label };
+    if (this._formError?.field === 'label' && label.trim()) this._formError = null;
+    this.requestUpdate();
+  }
+
+  _validateLink(value) {
+    return resolveLink(value, this._form.initial, this._site.linkTypes);
+  }
+
   _submitForm(event) {
     event.preventDefault();
-    const { elements } = event.currentTarget;
-    const { type, edit } = this._form;
-    const href = elements.namedItem('href').value.trim();
-    const label = type === 'button' ? elements.namedItem('label').value.trim() : '';
-    const variant = type === 'button' ? elements.namedItem('variant').value : '';
-    const invalid = (type === 'button' && !label && 'Enter a button label.') || (!safeHref(href) && LINK_HELP);
-    if (invalid) {
-      this._formError = invalid;
+    const {
+      type, edit, label: rawLabel, value, initial, canStyle,
+    } = this._form;
+    const label = type === 'button' ? rawLabel.trim() : '';
+    const composed = type === 'button' && !label
+      ? { ok: false, field: 'label', message: 'Enter a button label.' } : this._validateLink(value);
+    if (!composed.ok) {
+      this._formError = { field: composed.field, message: composed.message };
+      this._focusError = composed.field;
       this.requestUpdate();
       return;
     }
+    const { href } = composed;
     const { state } = this._view;
+    const styleArg = canStyle && value.style !== initial.style ? value.style : undefined;
     const changes = {
-      link: () => setLink(state, href),
-      button: () => (edit ? editButton(state, label, href, variant) : addButton(state, label, href, variant)),
+      link: () => setLink(state, href, styleArg),
+      button: () => (edit ? editButton(state, label, href, value.style) : addButton(state, label, href, value.style)),
     };
     const tr = changes[type]();
-    if (tr) this._view.dispatch(tr);
+    const applied = tr && state.applyTransaction(tr);
+    const changed = applied && applied.state.doc !== state.doc;
+    if (!applied?.transactions.length || (changed && this._serialize(applied.state.doc) === null)) {
+      this._refuse();
+      return;
+    }
+    if (changed) this._change(state, applied.state);
+    else this._show(applied.state);
     this._closeForm();
   }
 
@@ -477,7 +520,12 @@ export class EwRichText extends LitElement {
     const tool = this._syncTools();
     if (this._focusForm) {
       this._focusForm = false;
-      this.shadowRoot.querySelector('form input')?.focus();
+      this.shadowRoot.querySelector('form :is(input, select)')?.focus();
+    }
+    if (this._focusError) {
+      const name = this._focusError;
+      this._focusError = '';
+      this.shadowRoot.querySelector('form')?.elements.namedItem(name)?.focus();
     }
     if (this._focusTool) {
       this._focusTool = false;
@@ -490,31 +538,38 @@ export class EwRichText extends LitElement {
     this._view?.focus();
   }
 
-  // The site's variants, plus an existing button's variant when the site does not list it.
-  _variants(current) {
-    const variants = this._site.buttons.map(({ marks, label }) => [marks, label]);
-    const listed = variants.some(([marks]) => marks === current);
-    return listed ? variants : [...variants, [current, 'Current style']];
-  }
-
   _renderForm() {
     const form = this._form;
     if (!form) return nothing;
     const button = form.type === 'button';
+    const { allowed } = this._policy;
+    const buttons = form.canStyle
+      ? this._site.buttons.filter(({ marks }) => allowed.has(`buttons ${marks}`))
+      : undefined;
+    const textLinkBlocked = form.textLinkBlocked
+      || (!allowed.has('link') && (button || form.initial.style !== '')
+        ? 'This field does not allow plain text links.' : '');
+    const labelError = this._formError?.field === 'label';
+    const labelErrorId = `${this._id}-label-error`;
     return html`
       <form class="ew-rich-text-form" @submit=${this._submitForm} @keydown=${this._formKey}>
         ${button ? html`
           <label for="${this._id}-label">Button label</label>
-          <input id="${this._id}-label" name="label" type="text" class="nx-input" .value=${form.label}>
-          <fieldset class="ew-rich-text-variants">
-            <legend>Button style</legend>
-            <div class="ew-rich-text-segments">${this._variants(form.variant).map(([value, name]) => html`
-              <label><input type="radio" name="variant" value=${value} .checked=${form.variant === value}>${name}</label>`)}
-            </div>
-          </fieldset>` : nothing}
-        <label for="${this._id}-href">${button ? 'Button link' : 'Link'}</label>
-        <input id="${this._id}-href" name="href" type="text" class="nx-input" .value=${form.href}>
-        ${this._formError ? html`<p class="nx-input-error-msg" role="alert">${this._formError}</p>` : nothing}
+          <input id="${this._id}-label" name="label" type="text" class="nx-input" .value=${form.label}
+            aria-invalid=${labelError ? 'true' : nothing}
+            aria-describedby=${labelError ? labelErrorId : nothing}
+            @input=${this._changeLabel}>
+          ${labelError ? html`<p id=${labelErrorId} class="ew-link-error" role="alert">${this._formError.message}</p>` : nothing}` : nothing}
+        ${renderLinkControls({
+          id: this._id,
+          value: form.value,
+          buttons,
+          textLinkBlocked,
+          linkTypes: this._site.linkTypes,
+          linkTypesError: this._site.linkTypesError,
+          error: this._formError,
+          onChange: (property, next) => this._changeForm(property, next),
+        })}
         <div class="ew-rich-text-actions">
           <button type="submit" class="primary">${button && !form.edit ? 'Add' : 'Apply'}</button>
           ${!button && linkAt(this._view.state) ? html`

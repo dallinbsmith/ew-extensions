@@ -6,6 +6,12 @@ export const normalizeBlockName = (name) => (name || '').toLowerCase().replace(/
 export const normalizeVariant = (value) => (value || '').split(',').map(normalizeBlockName).sort().join(',');
 export const normalizeForSlashMenu = (value) => value?.toLowerCase().trim().replace(/\s+/g, '-');
 export const targetKey = (target) => JSON.stringify(target);
+// A link's href and button style are one draft value, so a change to either is a conflict for both.
+export const linkPair = (href, buttonStyle) => JSON.stringify([href, buttonStyle ?? null]);
+export const readLinkPair = (pair) => {
+  const [href, buttonStyle] = JSON.parse(pair);
+  return { href, buttonStyle };
+};
 export const sameTarget = (a, b) => !!a && !!b && a.attribute === b.attribute && a.index === b.index;
 
 const RICH_UNREADABLE = "This content is read-only: it has formatting or elements the rich text editor can't keep.";
@@ -298,9 +304,10 @@ const rowLayout = (row) => row.cells.map(cellLayout);
 const blockLayout = (block) => [block.name, block.variant, block.rows.map(rowLayout)];
 
 function fieldContent(field, edit) {
-  const value = edit && targetKey(field.target) === targetKey(edit.target)
-    ? { ...field, [edit.property]: edit.value } : field;
-  return [fieldLayout(value), value.value, value.href, value.alt,
+  const own = edit && targetKey(field.target) === targetKey(edit.target);
+  const value = own ? { ...field, [edit.property]: edit.value } : field;
+  const pair = own && edit.property === 'linkValue' ? value.linkValue : linkPair(value.href, value.buttonStyle);
+  return [fieldLayout(value), value.value, value.href === undefined ? undefined : pair,
     value.items?.map((item) => fieldContent(item, edit))];
 }
 const cellContent = (cell, edit) => cell.fields.map((field) => fieldContent(field, edit));

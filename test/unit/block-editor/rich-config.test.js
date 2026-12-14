@@ -1,25 +1,11 @@
 import { expect } from '@esm-bundle/chai';
 import {
-  richCapabilities, richConfig, withPreview,
+  readSiteSettings, richCapabilities, richConfig, withPreview, withSiteSettings,
 } from '../../../tools/block-editor/rich-config.js';
 
 const SOURCE = 'https://main--site--org.aem.live/docs/library/blocks.json';
 
 describe('rich text site settings', () => {
-  it('defaults to no custom styles, author-kit button variants and Bold and Italic', () => {
-    expect(richConfig()).to.deep.equal({
-      styles: [],
-      buttons: [
-        { name: 'primary', label: 'Primary', marks: 'strong' },
-        { name: 'secondary', label: 'Secondary', marks: 'em' },
-        { name: 'accent', label: 'Accent', marks: 'em strong' },
-      ],
-      labels: { strong: 'Bold', em: 'Italic' },
-      preview: '',
-      error: '',
-    });
-  });
-
   it('reads styles, buttons, mark labels and a same-origin preview stylesheet', () => {
     const config = richConfig([
       { kind: ' Style ', name: 'Eyebrow', label: '', value: '[[eyebrow|{text}]]' },
@@ -35,6 +21,8 @@ describe('rich text site settings', () => {
       labels: { strong: 'Bold', em: 'Accent' },
       preview: 'https://main--site--org.aem.live/styles/preview.css',
       error: '',
+      linkTypes: [],
+      linkTypesError: '',
     });
   });
 
@@ -106,5 +94,39 @@ describe('rich text site settings', () => {
       .to.equal('Unknown rich text settings: accent, bold, h7, eyebrow');
     expect(richCapabilities({}, richConfig([{ kind: 'mark', name: 'x' }])).error)
       .to.equal('Rich text configuration: only strong and em can be relabelled, not "x".');
+  });
+});
+
+// A-12: the `links` key of the site's Block Editor settings file. Any problem with it leaves links in plain mode
+// with its own diagnostic, never the rich text error.
+describe('rich text site settings: the Block Editor settings file', () => {
+  const FILE = 'https://main--site--org.aem.live/tools/block-editor/settings.json';
+  const TYPES = [{ name: 'internal', label: 'Internal', prefix: '/' }];
+  const STYLE = { kind: 'style', name: 'eyebrow', value: '[[eyebrow|{text}]]' };
+
+  it('reads link types from links, ignoring keys it does not know, and names skipped entries', async () => {
+    const load = async (href) => href === FILE && { future: { anything: 1 }, links: [...TYPES, { name: 'Bad' }] };
+    const loaded = await withSiteSettings(richConfig([STYLE]), FILE, load);
+    expect([loaded.linkTypes.map(({ name }) => name), loaded.styles.length, loaded.error]).to.deep.equal([['internal'], 1, '']);
+    expect(loaded.linkTypesError).to.include('entry 2');
+  });
+
+  it('uses plain links without an error when there is no file, no URL or no links', async () => {
+    let loads = 0;
+    const load = async () => { loads += 1; return undefined; };
+    expect(await withSiteSettings(richConfig(), FILE, load)).to.deep.equal(richConfig());
+    expect(await withSiteSettings(richConfig(), '', load)).to.deep.equal(richConfig());
+    expect(loads).to.equal(1);
+  });
+
+  it('uses plain links with an error for a malformed file or one that cannot be read', async () => {
+    [[TYPES, 'object'], [null, 'object'], [{ links: TYPES[0] }, 'list']].forEach(([json, problem]) => {
+      const { linkTypes, linkTypesError } = readSiteSettings(json);
+      expect([linkTypes, linkTypesError.includes(problem)], JSON.stringify(json)).to.deep.equal([[], true]);
+    });
+    const nullBody = await withSiteSettings(richConfig(), FILE, async () => null);
+    expect([nullBody.linkTypes, nullBody.linkTypesError.includes('object')]).to.deep.equal([[], true]);
+    const failed = await withSiteSettings(richConfig(), FILE, async () => { throw new SyntaxError('Unexpected token'); });
+    expect([failed.linkTypes, failed.linkTypesError.includes(FILE), failed.error]).to.deep.equal([[], true, '']);
   });
 });

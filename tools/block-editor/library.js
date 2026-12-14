@@ -8,6 +8,7 @@ import { tokenKeys } from './schema.js';
 
 const libraries = new Map();
 const stylesheets = new Map();
+const settingsFiles = new Map();
 const descriptions = new WeakMap();
 let dependencies;
 
@@ -123,6 +124,39 @@ export function loadStylesheet(href) {
   return sheet;
 }
 
+const SETTINGS_PATH = '/tools/block-editor/settings.json';
+const HOST_LABEL = /^[a-z0-9-]+$/i;
+
+/** The settings file on the site's code origin, or `''` when that origin is not https or cannot be formed. */
+export function siteSettingsUrl(org, site, { ref, live } = libraryConfig) {
+  if (ref === 'local') {
+    const url = URL.parse(SETTINGS_PATH, live);
+    return url?.protocol === 'https:' ? url.href : '';
+  }
+  return [ref, site, org].every((part) => HOST_LABEL.test(part ?? ''))
+    ? `https://${ref}--${site}--${org}.aem.live${SETTINGS_PATH}` : '';
+}
+
+async function fetchSettings(href) {
+  // A site without the file usually sends no CORS headers either, so a blocked request reads like a 404.
+  const response = await fetchLibraryResource(href).catch((error) => {
+    if (error instanceof TypeError) return undefined;
+    throw error;
+  });
+  if (!response || response.status === 404) return undefined;
+  if (!response.ok) throw new Error(`Unable to fetch ${href}: ${response.status}`);
+  return response.json();
+}
+
+/** The settings file, fetched once per href. A 404 or a request the browser blocks is `undefined`. */
+export function loadSiteSettings(href) {
+  if (settingsFiles.has(href)) return settingsFiles.get(href);
+  const json = fetchSettings(href);
+  json.catch(() => {});
+  settingsFiles.set(href, json);
+  return json;
+}
+
 async function getBlockVariants(path) {
   const hosted = ['hlx.page', 'hlx.live', 'aem.page', 'aem.live'].some((suffix) => {
     try { return new URL(path).hostname.endsWith(suffix); } catch { return false; }
@@ -197,6 +231,7 @@ export const isMultiBlock = async (org, site, name) => (
 export const resetBlockLibraryCache = () => {
   libraries.clear();
   stylesheets.clear();
+  settingsFiles.clear();
 };
 export const resetBlockOptionsCache = resetBlockLibraryCache;
 

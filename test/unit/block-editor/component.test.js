@@ -1,9 +1,13 @@
 import { expect } from '@esm-bundle/chai';
 import { nothing } from 'da-lit';
+import { sendKeys } from '@web/test-runner-commands';
 import { loadBlockModel, resetBlockModelCache } from '../../../tools/block-editor/models.js';
 import { processBlockOptions } from '../../../tools/block-editor/fields.js';
 import { getTokenFields } from '../../../tools/block-editor/schema.js';
-import { previewWarning, richConfig, withPreview } from '../../../tools/block-editor/rich-config.js';
+import {
+  previewWarning, richConfig, withPreview,
+} from '../../../tools/block-editor/rich-config.js';
+import { ENTRIES, TYPES } from './fixtures/link-types.js';
 
 // The da-lit stub keeps templates as { strings, values }. Inline the values, escaped and quoted as Lit
 // would bind them, and parse the markup inertly so tests can query it.
@@ -388,11 +392,370 @@ describe('block editor sidebar workflow', () => {
     sdk.callback(linked);
     const current = element._fields[0];
     await element._commitText(current, 'Updated');
-    await element._commitLink({ ...current, href: '/old' }, '/new');
+    await element._commitValue({ ...current, href: '/old' }, 'href', '/new', 'setLink');
     expect(calls[0][1].changes[0]).to.deep.equal({ type: 'setText', target: fieldTarget, value: 'Updated' });
     expect(calls[1][1].changes[0]).to.deep.equal({ type: 'setLink', target: fieldTarget, href: '/new' });
     expect(JSON.stringify(renderNow(element))).not.to.include('Saved to DA');
   });
+  // A-12: the linked field's URL box becomes one group of typed link controls, rendered with real Lit so the
+  // controls update in place as they do in the editor.
+  describe('typed link controls', () => {
+    const DEFINITION = {
+      key: 'cta', label: 'CTA', rowIndex: 0, cellIndex: 0, fieldIndex: 0, type: 'text', rowCount: 1, cellCount: 1, fieldCount: 1,
+    };
+    let stored;
+    let revision;
+    let writes;
+    let applyChanges;
+    let reloadLibrary;
+    let describeSource;
+    let lit;
+
+    // Loaded only after block-editor.js has read its page parameters in the suite's before hook.
+    before(async () => {
+      ({ describeBlock: describeSource } = await import('../../../tools/block-editor/document.js'));
+      lit = await import('https://da.live/deps/lit/dist/index.js');
+    });
+
+    const toLit = (value) => {
+      if (Array.isArray(value)) return value.map(toLit);
+      if (value === nothing) return lit.nothing;
+      if (value?.strings && Array.isArray(value.values)) return lit.html(value.strings, ...value.values.map(toLit));
+      return value;
+    };
+    const paint = () => lit.render(toLit(renderNow(element)), element.shadowRoot, { host: element });
+    const group = () => element.shadowRoot.querySelector('[data-field="CTA"]');
+    const control = (name) => group()?.querySelector(`[name="${name}"]`) ?? null;
+    const focused = () => element.shadowRoot.activeElement;
+    const settle = async () => { await flush(); await flush(); await flush(); await element._fieldWriteQueue; await flush(); };
+    // A background page (WTR runs files in parallel) moves activeElement on focus() but fires no focus
+    // events. Deliver the browser's transition when it did not, so every move has exactly one focusout.
+    const moveFocus = (target) => {
+      const from = focused();
+      let delivered = false;
+      const seen = () => { delivered = true; };
+      element.shadowRoot.addEventListener('focusout', seen, { capture: true });
+      try { target.focus(); } finally { element.shadowRoot.removeEventListener('focusout', seen, { capture: true }); }
+      if (delivered || !from || from === target) return;
+      const { FocusEvent } = window;
+      from.dispatchEvent(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: target }));
+      target.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true, relatedTarget: from }));
+    };
+    const enter = (name, value) => {
+      const target = control(name);
+      moveFocus(target);
+      target.value = value;
+      expect(target.value, `${name} offers ${JSON.stringify(value)}`).to.equal(value);
+      target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      paint();
+    };
+    // The type goes first because it decides which other controls are shown.
+    const fill = (values) => Object.entries(values).sort(([a], [b]) => (b === 'link-type') - (a === 'link-type'))
+      .forEach(([name, value]) => enter(name, value));
+    const leave = async () => {
+      moveFocus(element.shadowRoot.querySelector('.ew-block-name'));
+      await settle();
+      paint();
+    };
+    const linkWrites = () => writes.flatMap((request) => request.changes).filter((change) => change.type === 'setLink');
+    const errorOn = (name) => {
+      const described = control(name).getAttribute('aria-describedby') ?? '';
+      const alerts = [...element.shadowRoot.querySelectorAll('[role=alert]')].filter((alert) => alert.textContent.trim());
+      return [control(name).getAttribute('aria-invalid') === 'true', alerts.length,
+        alerts.some((alert) => alert.id && described.includes(alert.id))];
+    };
+
+    const describeStored = () => {
+      const described = describeSource({ html: `<table><tr><td>Cards</td></tr><tr><td>${stored}</td></tr></table>`, index: 10 });
+      const linked = JSON.parse(JSON.stringify(described).replaceAll('"source-block"', '"data-block-index"'));
+      return {
+        documentId: 'doc', revision, html: '<main>Preview</main>', editable: true, blocks: [linked], selectedBlock: blockTarget,
+      };
+    };
+    const site = (linkTypes = TYPES, linkTypesError = '') => ({ ...richConfig(), linkTypes, linkTypesError });
+    const show = (html, types = TYPES, error = '') => {
+      stored = html;
+      revision += 1;
+      sdk.callback(describeStored());
+      element._fieldDefinitions = [DEFINITION];
+      element._richConfig = site(types, error);
+      paint();
+    };
+    // The host side of setLink for the one-link fixtures below: a new href, and wrappers for a new style.
+    const write = ({ href, buttonStyle }) => {
+      const doc = new DOMParser().parseFromString(stored, 'text/html');
+      const anchor = doc.querySelector('a');
+      anchor.setAttribute('href', href);
+      const wrapped = ['strong', 'em'].filter((tag) => buttonStyle?.includes(tag))
+        .reduce((inner, tag) => `<${tag}>${inner}</${tag}>`, anchor.outerHTML);
+      stored = buttonStyle === undefined ? doc.body.innerHTML : `<p>${wrapped}</p>`;
+    };
+
+    beforeEach(() => {
+      stored = '';
+      revision = 0;
+      writes = [];
+      reloadLibrary = element._reloadLibrary;
+      element._reloadLibrary = async () => {};
+      applyChanges = sdk.actions.applyChanges;
+      sdk.actions.applyChanges = async (request) => {
+        writes.push(request);
+        calls.push(['applyChanges', request]);
+        request.changes.forEach((change) => { if (change.type === 'setLink') write(change); });
+        revision = request.revision + 1;
+        const next = describeStored();
+        sdk.callback(next);
+        return { ...next, reply: next };
+      };
+    });
+    afterEach(() => {
+      sdk.actions.applyChanges = applyChanges;
+      element._reloadLibrary = reloadLibrary;
+    });
+
+    it('opens a stored link as its type, destination, hash and button style', () => {
+      [
+        ['<p><a href="/docs?x=1#top">Go</a></p>', ['internal', 'docs?x=1', 'top', '']],
+        ['<p><em><strong><a href="mailto:a@example.com">Go</a></strong></em></p>', ['email', 'a@example.com', undefined, 'em strong']],
+      ].forEach(([html, expected]) => {
+        show(html);
+        expect(['link-type', 'href', 'hash', 'variant'].map((name) => control(name)?.value), html).to.deep.equal(expected);
+      });
+    });
+
+    it('offers the site link types as labelled native controls, with the declared button styles', () => {
+      show('<p><a href="/old">Go</a></p>');
+      const label = (name) => control(name).labels[0].textContent.trim();
+      expect(['link-type', 'href', 'hash', 'variant'].map(label)).to.deep.equal(['Link type', 'Path', 'Hash (optional)', 'Button style']);
+      const options = (name) => [...control(name).options].map((option) => [option.value, option.textContent.trim()]);
+      expect(options('link-type')).to.deep.equal([['internal', 'Internal'], ['external', 'External'], ['email', 'Email'],
+        ['phone', 'Phone'], ['download', 'Download']]);
+      expect(options('variant')).to.have.deep.members([['', 'Text link'], ['strong', 'Primary'], ['em', 'Secondary'], ['em strong', 'Accent']]);
+      show('<p><a href="/old">Go</a></p>', TYPES.slice(0, 1), 'Link types: skipped "x" needs a label.');
+      expect(group().textContent).to.include('Link types: skipped "x" needs a label.');
+    });
+
+    it('re-reads an unedited link against the link types a library refresh loads', () => {
+      show('<p><a href="/files/a.pdf">Go</a></p>');
+      expect([control('link-type').value, control('href').value]).to.deep.equal(['download', 'a.pdf']);
+      element._richConfig = site(TYPES.slice(0, 1));
+      paint();
+      expect([control('link-type').value, control('href').value]).to.deep.equal(['internal', 'files/a.pdf']);
+    });
+
+    it('offers one URL input and no type or hash in plain mode, and stores the URL as typed', async () => {
+      show('<p><a href="/old#top">Go</a></p>', []);
+      expect([control('link-type'), control('hash'), control('href').value]).to.deep.equal([null, null, '/old#top']);
+      expect(control('href').labels[0].textContent.trim()).to.equal('URL');
+      fill({ href: ' https://x.test/a#b ' });
+      await leave();
+      expect(linkWrites()).to.deep.equal([{ type: 'setLink', target: fieldTarget, href: 'https://x.test/a#b' }]);
+    });
+
+    it('opens an href no type matches as the current link, and keeps it while only its style changes', async () => {
+      show('<p><a href="http://x.test/old">Go</a></p>');
+      const current = [...control('link-type').options].find((option) => option.selected);
+      expect([current.value, current.textContent.trim(), current.disabled]).to.deep.equal(['', 'Current link', true]);
+      expect([control('href').value, control('hash')]).to.deep.equal(['http://x.test/old', null]);
+      expect(group().textContent).to.include('Existing link format: kept until you change its type or destination.');
+      fill({ variant: 'strong' });
+      await leave();
+      expect(linkWrites()).to.deep.equal([{
+        type: 'setLink', target: fieldTarget, href: 'http://x.test/old', buttonStyle: 'strong',
+      }]);
+    });
+
+    it('shows no button style for a link that cannot be a button, and still edits its href', async () => {
+      show('<h3><a href="/old">Go</a></h3>');
+      expect(control('variant')).to.equal(null);
+      fill({ href: '/new' });
+      await leave();
+      expect(linkWrites()).to.deep.equal([{ type: 'setLink', target: fieldTarget, href: '/new' }]);
+    });
+
+    it('stores a typed link once the author leaves the group', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      fill({ 'link-type': 'internal', href: '/docs', hash: 'top' });
+      await settle();
+      expect(linkWrites(), 'before leaving').to.deep.equal([]);
+      await leave();
+      expect(linkWrites()).to.deep.equal([{ type: 'setLink', target: fieldTarget, href: '/docs#top' }]);
+      expect(stored).to.equal('<p><a href="/docs#top">Go</a></p>');
+    });
+
+    it('writes a button style, keeping the href bytes', async () => {
+      for (const [before, href, buttonStyle, after] of [
+        ['<a href="/docs#">Go</a>', '/docs#', 'em strong', '<em><strong><a href="/docs#">Go</a></strong></em>'],
+        ['<b><a href="/old">Go</a></b>', '/old', 'em', '<em><a href="/old">Go</a></em>'],
+        ['<strong><a href="/old">Go</a></strong>', '/old', '', '<a href="/old">Go</a>'],
+      ]) {
+        writes = [];
+        show(`<p>${before}</p>`);
+        fill({ variant: buttonStyle });
+        await leave();
+        expect(linkWrites()).to.deep.equal([{
+          type: 'setLink', target: fieldTarget, href, buttonStyle,
+        }]);
+        expect([stored, control('variant').value]).to.deep.equal([`<p>${after}</p>`, buttonStyle]);
+      }
+    });
+
+    it('commits nothing for an invalid destination, keeps the edit across a repaint and links the error', async () => {
+      for (const [type, href] of [['internal', 'https://x.test/a'], ['internal', 'javascript:alert(1)']]) {
+        show('<p><a href="/old">Go</a></p>');
+        fill({ 'link-type': type, href });
+        await leave();
+        expect([control('link-type').value, control('href').value, ...errorOn('href')]).to.deep.equal([type, href, true, 1, true]);
+        fill({ 'link-type': 'internal', href: 'old' });
+        await leave();
+        expect(errorOn('href'), href).to.deep.equal([false, 0, false]);
+      }
+      expect(linkWrites()).to.deep.equal([]);
+    });
+
+    it('links a hash error to the hash control', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      fill({ href: '/docs', hash: 'a b' });
+      await leave();
+      expect([linkWrites(), errorOn('hash'), errorOn('href')[0]]).to.deep.equal([[], [true, 1, true], false]);
+    });
+
+    it('writes nothing while focus moves inside the group, then once on leaving it', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      fill({ href: '/new' });
+      ['hash', 'variant', 'link-type', 'href'].forEach((name) => moveFocus(control(name)));
+      await settle();
+      expect(linkWrites()).to.deep.equal([]);
+      await leave();
+      expect(linkWrites()).to.deep.equal([{ type: 'setLink', target: fieldTarget, href: '/new' }]);
+    });
+
+    it('writes nothing when the author opens the group and leaves without a change', async () => {
+      show('<p><a href="/docs#">Go</a></p>');
+      ['href', 'link-type', 'variant'].forEach((name) => moveFocus(control(name)));
+      await leave();
+      fill({ href: '/other' });
+      fill({ href: 'docs' });
+      await leave();
+      expect([linkWrites(), stored]).to.deep.equal([[], '<p><a href="/docs#">Go</a></p>']);
+    });
+
+    it('applies on Enter in the destination or the hash without submitting anything around it, and only once', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      const pressed = [];
+      element.shadowRoot.addEventListener('keydown', (event) => { if (event.key === 'Enter') pressed.push(event); });
+      fill({ href: '/new' });
+      moveFocus(control('href'));
+      await sendKeys({ press: 'Enter' });
+      await settle();
+      expect(pressed.map((event) => event.defaultPrevented)).to.deep.equal([true]);
+      expect(linkWrites()).to.deep.equal([{ type: 'setLink', target: fieldTarget, href: '/new' }]);
+      paint();
+      fill({ hash: 'top' });
+      moveFocus(control('hash'));
+      await sendKeys({ press: 'Enter' });
+      await leave();
+      expect(linkWrites().map(({ href }) => href)).to.deep.equal(['/new', '/new#top']);
+    });
+
+    it('does not write over a remote change to the same link', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      fill({ href: '/mine' });
+      stored = '<p><strong><a href="/old">Go</a></strong></p>';
+      revision += 1;
+      sdk.callback(describeStored());
+      await leave();
+      expect([linkWrites(), stored]).to.deep.equal([[], '<p><strong><a href="/old">Go</a></strong></p>']);
+    });
+
+    it('drops the edit and its error when the drafts are discarded', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      fill({ href: 'a b' });
+      await leave();
+      element._discardDrafts();
+      paint();
+      expect([control('link-type').value, control('href').value, errorOn('href')[1]]).to.deep.equal(['internal', 'old', 0]);
+      await leave();
+      expect(linkWrites()).to.deep.equal([]);
+    });
+
+    it('keeps a newer edit made while the previous link write is pending, then writes it once against the acknowledged revision', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      const acknowledge = sdk.actions.applyChanges;
+      const sent = [];
+      const held = [];
+      sdk.actions.applyChanges = (request) => {
+        sent.push(request);
+        return new Promise((resolve) => { held.push(() => resolve(acknowledge(request))); });
+      };
+      // Leaving the group must not await the write queue here: the host has not replied yet.
+      const depart = async () => {
+        moveFocus(element.shadowRoot.querySelector('.ew-block-name'));
+        await flush(); await flush(); await flush();
+      };
+      const release = async () => { held.shift()(); await flush(); await flush(); await flush(); };
+      fill({ href: '/a' });
+      await depart();
+      expect(sent.flatMap((request) => request.changes).map((change) => change.href)).to.deep.equal(['/a']);
+      fill({ href: '/b' });
+      await release();
+      paint();
+      expect(control('href').value, 'the newer edit survives the older reply').to.equal('/b');
+      expect(stored).to.equal('<p><a href="/a">Go</a></p>');
+      await depart();
+      while (held.length) await release();
+      sdk.actions.applyChanges = async (request) => { sent.push(request); return acknowledge(request); };
+      await settle();
+      const hrefs = sent.flatMap((request) => request.changes).filter((change) => change.type === 'setLink').map((change) => change.href);
+      expect(hrefs).to.deep.equal(['/a', '/b']);
+      expect(sent[1].revision).to.equal(sent[0].revision + 1);
+      expect(stored).to.equal('<p><a href="/b">Go</a></p>');
+    });
+
+    it('types /docs#top one key at a time without a hash conflict, and Enter writes it once', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      moveFocus(control('href'));
+      control('href').select();
+      for (const key of '/docs#top') {
+        await sendKeys({ type: key });
+        paint();
+        await flush();
+        expect(errorOn('href')[1], `after ${control('href').value}`).to.equal(0);
+      }
+      expect([control('href').value, control('hash').value, focused() === control('href')]).to.deep.equal(['/docs#top', '', true]);
+      await sendKeys({ press: 'Enter' });
+      await settle();
+      expect([linkWrites(), stored]).to.deep.equal([
+        [{ type: 'setLink', target: fieldTarget, href: '/docs#top' }], '<p><a href="/docs#top">Go</a></p>']);
+    });
+
+    it('works from the keyboard: type change keeps focus, Tab writes nothing, an error is linked and cleared, Enter applies once', async () => {
+      show('<p><a href="/old">Go</a></p>');
+      const type = control('link-type');
+      moveFocus(type);
+      await sendKeys({ press: 'p' });
+      paint();
+      expect([type.value, control('link-type') === type, focused() === type]).to.deep.equal(['phone', true, true]);
+      await sendKeys({ press: 'Tab' });
+      paint();
+      expect(group().contains(focused()), 'Tab stays in the link group').to.equal(true);
+      moveFocus(control('href'));
+      control('href').select();
+      await sendKeys({ type: 'call me' });
+      await sendKeys({ press: 'Enter' });
+      await settle();
+      paint();
+      expect([linkWrites(), ...errorOn('href'), focused() === control('href')]).to.deep.equal([[], true, 1, true, true]);
+      control('href').select();
+      await sendKeys({ type: '+12025550100' });
+      await sendKeys({ press: 'Enter' });
+      await leave();
+      expect([linkWrites(), ...errorOn('href')]).to.deep.equal([
+        [{ type: 'setLink', target: fieldTarget, href: 'tel:+12025550100' }], false, 0, false]);
+    });
+  });
+
   it('does not render saving text while a document operation is pending', () => {
     element._documentBusy = true;
     expect(JSON.stringify(renderNow(element))).not.to.include('Reading or saving document');
@@ -955,6 +1318,7 @@ describe('block editor sidebar workflow', () => {
     let modelFetch;
     let index;
     let template;
+    let settings;
     const model = [{
       id: 'hero',
       ew: { version: 1 },
@@ -972,12 +1336,14 @@ describe('block editor sidebar workflow', () => {
       response = () => Response.json(model);
       index = { data: [] };
       template = '';
+      settings = {};
       modelFetch = window.fetch;
       window.fetch = async (url, options) => {
         requests.push(String(url));
         if (String(url).endsWith('/model.json')) return response();
         if (String(url).endsWith('/fixture/library.json')) return Response.json(index);
         if (String(url).endsWith('/fixture/model-cards.html')) return new Response(template);
+        if (String(url).endsWith('/tools/block-editor/settings.json')) return Response.json(settings);
         return modelFetch(url, options);
       };
       element._hashState = { org: 'org', site: 'site' };
@@ -1193,6 +1559,7 @@ describe('block editor sidebar workflow', () => {
       expect(requests).to.deep.equal([
         `${window.location.origin}/blocks/hero/model.json`,
         `${window.location.origin}/fixture/library.json`,
+        'https://main--site--org.aem.live/tools/block-editor/settings.json',
       ]);
       expect(element._generateFieldsContext).to.equal(null);
       expect(element._variantOptions).to.deep.equal([]);
@@ -1201,6 +1568,34 @@ describe('block editor sidebar workflow', () => {
       expect(element._fields.slice(0, 4).every((entry) => !entry.readOnly)).to.equal(true);
       expect(JSON.stringify(element._renderField(element._fields[2]))).not.to.include('URL');
       expect(JSON.stringify(element._renderFields())).to.include('Refresh model');
+    });
+
+    it('edits a model link with the site link types that its ew.linkTypes allows', async () => {
+      settings = { links: ENTRIES };
+      response = () => Response.json([{
+        ...model[0],
+        fields: [{
+          component: 'text', name: 'destination', label: 'Destination', ew: { selector: 'a[href]', linkTypes: ['external', 'nope'] },
+        }],
+      }]);
+      await selectHero();
+      const [destination] = element._fields;
+      const dom = renderDom(element._renderField(destination));
+      const options = [...dom.querySelectorAll('select[name="link-type"] option')].map((option) => option.getAttribute('value'));
+      expect(options, 'the current type stays offered').to.deep.equal(['internal', 'external']);
+      expect(dom.querySelector('.ew-link-config-error').textContent).to.equal('Unknown link types: nope.');
+      const group = dom.querySelector('[role="group"]');
+      expect(dom.getElementById(group.getAttribute('aria-labelledby')).textContent).to.equal('Destination');
+      let sent;
+      const apply = element._apply;
+      element._apply = async (request, change) => { sent = change; return {}; };
+      try {
+        const state = element._linkState(destination);
+        element._changeLink(destination, state, 'type', 'external');
+        element._changeLink(destination, state, 'destination', 'example.com');
+        await element._applyLink(destination, destination, state);
+      } finally { element._apply = apply; }
+      expect(sent).to.include({ type: 'setLink', href: 'https://example.com' });
     });
 
     it('edits alt, text and destination independently through the guarded source adapter', async () => {
@@ -1796,6 +2191,53 @@ describe('block editor sidebar workflow', () => {
       }
     });
 
+    it("reads link types from the site's settings file at its fixed path", async () => {
+      const { describeBlock } = await import('../../../tools/block-editor/document.js');
+      const { config } = await import('../../../tools/block-editor/config.js');
+      const originalFetch = window.fetch;
+      const originalLibrary = config.library;
+      const libraryIndex = 'https://library.test/library.json';
+      const settings = `https://${config.ref}--site--org.aem.live/tools/block-editor/settings.json`;
+      config.library = libraryIndex;
+      let reply;
+      const fetched = [];
+      window.fetch = async (url) => {
+        fetched.push(url);
+        if (url === settings) return reply;
+        return url === libraryIndex ? Response.json({ data: [{ name: 'content', path: 'https://library.test/content' }] })
+          : new Response(`<main><div>
+          <div class="content"><div><div><p>Title</p></div></div></div>${fieldsMetadata('<p>Title</p>')}</div></main>`);
+      };
+      const actions = { ...sdk.actions, describeBlock: async (args) => describeBlock(args) };
+      library.configureLibrary(actions);
+      element._hashState = { org: 'org', site: 'site' };
+      element._actions = actions;
+      try {
+        const selected = describeBlock({ html: '<table><tr><td>content</td></tr><tr><td><p>Hello</p></td></tr></table>' });
+        sdk.callback({ ...snapshot(3), blocks: [selected], selectedBlock: selected.target });
+        for (const [response, names, problem] of [
+          [Response.json({ links: [{ name: 'internal', label: 'Internal', prefix: '/' }], later: 1 }), ['internal'], ''],
+          [new Response('', { status: 404 }), [], ''],
+          [new Response('not json'), [], 'could not be loaded'],
+        ]) {
+          reply = response;
+          fetched.length = 0;
+          library.resetBlockLibraryCache();
+          await element._reloadLibrary();
+          const { linkTypes, linkTypesError } = element._richConfig;
+          expect([fetched.filter((url) => url === settings).length, linkTypes.map(({ name }) => name)], problem)
+            .to.deep.equal([1, names]);
+          if (problem) expect(linkTypesError).to.include(problem);
+          else expect(linkTypesError).to.equal('');
+        }
+      } finally {
+        config.library = originalLibrary;
+        window.fetch = originalFetch;
+        library.configureLibrary(sdk.actions);
+        library.resetBlockLibraryCache();
+      }
+    });
+
     it('publishes fields without waiting for the preview stylesheet, and keeps its failure until reset', async () => {
       const { describeBlock } = await import('../../../tools/block-editor/document.js');
       const { config } = await import('../../../tools/block-editor/config.js');
@@ -1887,11 +2329,16 @@ describe('block editor sidebar workflow', () => {
       const list = links.doc.querySelector('ol.ew-block-item-list');
       expect(notes(links)).to.deep.equal(['List help']);
       expect(list.nextElementSibling.textContent).to.equal('List help');
-      list.querySelectorAll('input[type="text"]').forEach((item) => {
+      // Item labels only: the typed link controls (name="href", name="hash") are text inputs too.
+      const labels = list.querySelectorAll('input[type="text"]:not([name])');
+      expect(labels.length).to.equal(items.length);
+      labels.forEach((item) => {
         expect(item.getAttribute('placeholder')).to.equal('Add a link');
         expect(item.getAttribute('aria-describedby')).to.equal(`ew-block-field-${links.field.key}-help`);
       });
-      expect(list.querySelector('input[type="url"]').getAttribute('aria-describedby')).to.equal(null);
+      const destination = list.querySelector('input[name="href"]');
+      expect(destination.getAttribute('.value')).to.equal('/two');
+      expect(destination.getAttribute('aria-describedby') ?? '').to.equal('');
     });
 
     it('describes Replace image with the image notes', () => {
@@ -2013,7 +2460,7 @@ describe('block editor sidebar workflow', () => {
         expect(radios(shade)[0].id).to.equal(id);
         expect(shade.doc.querySelector('b, [placeholder]')).to.equal(null);
         expect(links.doc.querySelectorAll('[role="radiogroup"]')).to.have.length(2);
-        expect(links.doc.querySelector('input[type="url"]').getAttribute('.value')).to.equal('/d');
+        expect(links.doc.querySelector('input[name="href"]').getAttribute('.value')).to.equal('/d');
       });
 
       it('keeps an off-list value with a warning and commits only option values', async () => {

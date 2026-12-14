@@ -1,8 +1,8 @@
 import { expect } from '@esm-bundle/chai';
 import {
   parseVariants, getBlockTableHtml, getBlockFieldTemplate, getBlockVariantOptions,
-  getBlockVariantChoices, configureLibrary, loadBlockLibrary, loadStylesheet, resetBlockLibraryCache,
-  getMultiBlockTemplateRow,
+  getBlockVariantChoices, configureLibrary, loadBlockLibrary, loadSiteSettings, loadStylesheet, resetBlockLibraryCache,
+  siteSettingsUrl, getMultiBlockTemplateRow,
 } from '../../../tools/block-editor/library.js';
 import {
   getConfig, validateBase, isLocalHost, setAdminEnvironment, ADMIN_URLS,
@@ -146,6 +146,7 @@ describe('block editor library fields sheet', () => {
 
   [
     [loadStylesheet, 'styles/preview.css', 'p { color: red; }', 401, (sheet) => sheet.cssRules[0].cssText],
+    [loadSiteSettings, 'tools/block-editor/settings.json', '{"links":[]}', 500, JSON.stringify],
   ].forEach(([load, path, body, failStatus, read]) => {
     it(`${load.name} fetches once per URL, with DA authentication on DA content, and keeps a failure until reset`, async () => {
       const href = `https://content.da.live/org/site/${path}`;
@@ -166,6 +167,33 @@ describe('block editor library fields sheet', () => {
       expect([first === second, read(first)]).to.deep.equal([true, body]);
       expect(calls).to.deep.equal([[href, { noRedirect: true }], [href, { noRedirect: true }]]);
     });
+  });
+
+  it('finds the settings file at a fixed path on the site code origin, over https only', () => {
+    const path = '/tools/block-editor/settings.json';
+    expect(siteSettingsUrl('org', 'site', { ref: 'main', live: 'https://da.live' }))
+      .to.equal(`https://main--site--org.aem.live${path}`);
+    expect(siteSettingsUrl('org', 'site', { ref: 'feature-1' })).to.equal(`https://feature-1--site--org.aem.live${path}`);
+    expect(siteSettingsUrl('org', 'site', { ref: 'local', live: 'https://local.test:3000' }))
+      .to.equal(`https://local.test:3000${path}`);
+    expect(siteSettingsUrl('org', 'site', { ref: 'local', live: 'http://localhost:3000' })).to.equal('');
+    ['x.evil.test/', 'a@b', 'a/b', '', undefined].forEach((ref) => {
+      expect(siteSettingsUrl('org', 'site', { ref }), String(ref)).to.equal('');
+      expect(siteSettingsUrl(ref, 'site', { ref: 'main' }), String(ref)).to.equal('');
+    });
+  });
+
+  it('reads a 404 or a settings request the browser blocks as no file, but keeps other errors', async () => {
+    const href = 'https://content.da.live/org/site/tools/block-editor/settings.json';
+    configureLibrary({ daFetch: async () => new Response('', { status: 404 }) });
+    expect(await loadSiteSettings(href)).to.equal(undefined);
+    resetBlockLibraryCache();
+    let error = new TypeError('Failed to fetch');
+    configureLibrary({ daFetch: async () => { throw error; } });
+    expect(await loadSiteSettings(href)).to.equal(undefined);
+    resetBlockLibraryCache();
+    error = new Error('Signed out');
+    expect(await loadSiteSettings(href).then(() => '', (failed) => failed.message)).to.equal('Signed out');
   });
 
   it('leaves no unhandled rejection when nobody waits for a failed stylesheet', async () => {
