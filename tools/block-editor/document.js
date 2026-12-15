@@ -862,6 +862,19 @@ function applyChange(table, change, codec, richValue) {
     else cell.insertBefore(parse(`<body>${change.html}`).body.firstElementChild, child ?? null);
     return;
   }
+  if (change.type === 'duplicateBlockRow') {
+    if (!Number.isSafeInteger(change.rowIndex) || change.rowIndex < 0 || !row) {
+      throw fail('INVALID_CHANGE', 'The item is no longer available.');
+    }
+    const copy = row.cloneNode(true);
+    // A div block is rebuilt from its source rows, so the copy reuses the original's row and cell elements.
+    if (sourceRows.has(row)) sourceRows.set(copy, sourceRows.get(row));
+    [...row.cells].forEach((cell, cellIndex) => {
+      if (sourceCells.has(cell)) sourceCells.set(copy.cells[cellIndex], sourceCells.get(cell));
+    });
+    row.after(copy);
+    return;
+  }
   if (change.type === 'moveBlockRow') {
     const rows = [...table.rows].slice(1);
     const moved = rows.splice(change.from, 1)[0];
@@ -966,6 +979,36 @@ function writeTable(element, table, change) {
   }));
   return element;
 }
+
+const itemRow = (element, rowIndex) => (element.tagName === 'TABLE' ? element.rows[rowIndex + 1] : element.children[rowIndex]);
+const dropBlankText = (node) => [...(node?.childNodes ?? [])]
+  .filter((child) => child.nodeType === Node.TEXT_NODE && !child.textContent.trim())
+  .forEach((child) => child.remove());
+// Whitespace between a row's cells is formatting, not content; everything else, attributes included, must match.
+const rowContent = (row) => {
+  const copy = row?.cloneNode(true);
+  dropBlankText(copy);
+  return copy;
+};
+// A div block is rebuilt from its cells, so anything else in it, in any row, must survive for the write to be exact.
+const blockContent = (element) => {
+  const copy = element.cloneNode(true);
+  dropBlankText(copy);
+  [...copy.children].forEach(dropBlankText);
+  return copy;
+};
+const assertExactCopy = (source, copy) => {
+  if (!source || !copy?.isEqualNode(source)) {
+    throw fail('NOT_LOSSLESS', 'This item has markup the sidebar cannot copy exactly. Copy it in the document instead.');
+  }
+};
+const assertExactBlock = (before, rowIndex, after) => {
+  if (!before) return;
+  before.children[rowIndex].after(before.children[rowIndex].cloneNode(true));
+  if (!blockContent(after).isEqualNode(before)) {
+    throw fail('NOT_LOSSLESS', 'This block has markup the sidebar cannot keep exactly. Copy the item in the document instead.');
+  }
+};
 
 export function createDocumentActions(sdk, { admin = 'https://admin.da.live', onSnapshot } = {}) {
   const {
@@ -1244,8 +1287,14 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
         let element = elements[live.index];
         request.changes.forEach((change) => {
           const table = blockTable(element);
+          const duplicate = change.type === 'duplicateBlockRow';
+          const source = duplicate ? rowContent(itemRow(element, change.rowIndex)) : null;
+          const block = duplicate && element.tagName !== 'TABLE' ? blockContent(element) : null;
           applyChange(table, change, codec, sent);
           element = writeTable(element, table, change);
+          if (!duplicate) return;
+          assertExactCopy(source, rowContent(itemRow(element, change.rowIndex + 1)));
+          assertExactBlock(block, change.rowIndex, element);
         });
         const forget = keepAlt(element, request.changes);
         let result;

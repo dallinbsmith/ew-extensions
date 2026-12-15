@@ -53,6 +53,7 @@ const [formStyle, buttonsStyle, pageStyle, style] = await Promise.all([
 
 const ADD_ICON_SRC = `${codeBase}/img/icons/s2-icon-addcircle-20-n.svg`;
 const DELETE_ICON_SRC = `${codeBase}/img/icons/s2-icon-delete-20-n.svg`;
+const DUPLICATE_ICON_SRC = `${codeBase}/img/icons/duplicate-20.svg`;
 const MAX_ITEM_TEXT_LENGTH = 30;
 const OUT_OF_SYNC_ERRORS = new Set(['STALE_REVISION', 'STALE_LIVE', 'WRONG_DOCUMENT', 'WRONG_SELECTION']);
 const ALT_STATE = 'imageAltState';
@@ -972,6 +973,45 @@ export class EwBlockProperties extends LitElement {
     this._apply(view, { type: 'deleteBlockRow', target: view.target, rowIndex: index });
   }
 
+  // Copies the item's stored row, so an unsaved draft in it would be left out of the copy. Drafts are
+  // keyed by row position, so a draft on a later item would land on a different item once the copy shifts it.
+  async _onDuplicateItem(index) {
+    const view = this._getItemView();
+    if (!view) return;
+    const shifted = [...this._session.drafts].filter(([, { target }]) => (
+      target?.index === view.target.index && target.rowIndex >= index));
+    // An edited link form keeps its own state by position, even when its value is back to the stored one.
+    const unsaved = shifted.find(([, { target, value, base, property }]) => value !== base
+      || (target.rowIndex > index && property === 'linkValue'));
+    if (unsaved) {
+      const item = unsaved[1].target.rowIndex + 1;
+      this._setFieldError({
+        code: 'UNSAVED_DRAFT',
+        message: item === index + 1
+          ? `Save or discard your changes to item ${item} before duplicating it.`
+          : `Save or discard your changes to item ${item} before duplicating item ${index + 1}.`,
+      });
+      return;
+    }
+    // The rest hold no changes, only the stored value of the item they were opened on.
+    shifted.filter(([, { target }]) => target.rowIndex > index)
+      .forEach(([key]) => this._session.drafts.delete(key));
+    const expanded = [...this._expandedItems].map((entry) => (entry > index ? entry + 1 : entry));
+    const context = { connection: this._connection, request: view };
+    await this._keepFocus(async () => {
+      const result = await this._apply(view, { type: 'duplicateBlockRow', target: view.target, rowIndex: index });
+      // Drafts above the copy kept their rows; they stay saveable once the reply proves nothing else changed.
+      if (result?.reply && this._connection === context.connection) {
+        this._session.rebaseInserted(result.reply, view.target, index + 1);
+      }
+      if (result && this._sameBlockSelected(context)) this._expandedItems = new Set([...expanded, index + 1]);
+      // The new item changes the block's structure, which reloads its fields; focus waits for that render.
+      await this._libraryLoading?.catch(() => {});
+      return result;
+    }, () => (this._sameBlockSelected(context)
+      ? this.shadowRoot.querySelectorAll('.ew-block-multi-item')[index + 1] : null));
+  }
+
   _clearDragState() {
     this._dragSource = null;
     this._dragIndex = undefined;
@@ -1126,6 +1166,11 @@ export class EwBlockProperties extends LitElement {
               </button>
               ` : nothing}
               <div class="ew-block-item-preview">${this._renderItemPreview(index)}</div>
+              <button type="button" class="nx-action-btn-icon nx-btn-sm ew-block-item-duplicate"
+                draggable="false" aria-label=${`Duplicate item ${index + 1}`} title="Duplicate item"
+                ?disabled=${this._disabled} @click=${() => this._onDuplicateItem(index)}>
+                <svg aria-hidden="true" viewBox="0 0 20 20"><use href="${DUPLICATE_ICON_SRC}#icon"></use></svg>
+              </button>
               <button type="button" class="nx-action-btn-icon nx-btn-sm"
                 draggable="false" aria-label=${`Delete item ${index + 1}`}
                 ?disabled=${this._disabled} @click=${() => this._onDeleteItem(index)}>

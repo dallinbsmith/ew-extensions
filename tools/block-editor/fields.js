@@ -444,6 +444,34 @@ export class EditorSession {
     };
   }
 
+  /**
+   * After this session duplicated row `inserted - 1` of `target`, re-anchors drafts above the copy to the
+   * host's exact reply, but only where the reply is the draft's own snapshot plus that one copied row.
+   */
+  rebaseInserted(reply, target, inserted) {
+    const after = projectSnapshot(reply, this.rich);
+    const block = after?.blocks?.find((entry) => sameTarget(entry.target, target));
+    const copy = block?.rows[inserted];
+    const source = block?.rows[inserted - 1];
+    if (!copy || !source) return;
+    if (JSON.stringify(rowContent(copy)) !== JSON.stringify(rowContent({ ...source, key: copy.key }))) return;
+    this.drafts.forEach((draft) => {
+      if (!sameTarget(draft.target, target) || draft.target.rowIndex >= inserted) return;
+      const before = projectSnapshot(draft.snapshot, this.rich);
+      const expected = before?.blocks && {
+        ...before,
+        blocks: before.blocks.map((entry) => (sameTarget(entry.target, target)
+          ? { ...entry, rows: entry.rows.toSpliced(inserted, 0, copy) } : entry)),
+      };
+      const current = snapshotField(after, draft.target);
+      if (expected && current && !current.readOnly && current[draft.property] === draft.base
+        && JSON.stringify(fieldLayout(current)) === draft.layout
+        && canIdentifyField(expected, after, draft.target)) {
+        Object.assign(draft, this.capture(draft.target, reply), { snapshot: reply });
+      }
+    });
+  }
+
   // Acknowledges a write against the host's exact reply, not the latest live document, so a newer
   // collaborator value stays a conflict for anything still waiting.
   acknowledge(edit, property, value, reply) {

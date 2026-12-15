@@ -907,6 +907,7 @@ to another block updates the sidebar, and moving outside all blocks clears it.
 | Change the variant | Use the variant group controls, on/off switches, or **Variant** when no groups are configured to update the block's variant tokens (`Name (token, token)`). Groups and switches keep other tokens. |
 | Replace the block | Click the block name to open the canvas's existing **Blocks** library and choose a replacement template. |
 | Edit repeating items | Expand an item to show its fields. Use **Add item** or its delete button to change the item count. |
+| Duplicate a repeating item | Select the item's **Duplicate item** button. An exact copy is inserted below it, then opened and focused (see [Duplicating an item](#duplicating-an-item)). |
 | Reorder repeating items | Drag an item by its header, or focus the item and press **Alt+ArrowUp** / **Alt+ArrowDown**. |
 | Edit lists | Change individual items, or use the list controls to add, delete, and reorder them. |
 | Replace an image | Click **Replace image** and choose a PNG, JPEG, GIF, or SVG file up to 20 MB. |
@@ -950,6 +951,33 @@ and follow its normal autosave; a successful sidebar update is not a separate
 confirmation that durable saving has finished. Rich text fields are the
 exception: they are written only when you select **Save changes**, and the
 written cell then follows the same autosave.
+
+### Duplicating an item
+
+On a `multi` block, each item has a **Duplicate item** button (named
+“Duplicate item 2” and so on) beside its delete button. Unlike **Add item**,
+which inserts the empty template row, it copies the item's stored row,
+including its row and cell attributes, images and links, and inserts the copy
+directly below it in one guarded write. The copy is then expanded and receives
+focus, unless you have moved focus elsewhere meanwhile. It works the same with
+a [block model](#block-models) and needs no model setting: the copy gets the
+model's fields like any other item.
+
+- If the item, or any item below it in the block, has unsaved changes, such
+  as a rich text draft, the sidebar asks you to save or discard them first.
+  The copy matches what you see, and no change ends up on a different item
+  when the items below move down. Changes to items above it do not block.
+- If the copy cannot be proven identical to the source row, or any other part
+  of the block would not be kept exactly, for example because a row holds
+  text outside its cells, the write is refused with `NOT_LOSSLESS` and nothing
+  changes. Copy that item in the document instead.
+- There is no item limit to check: field `max` settings limit a value's
+  length, not the number of items.
+- Duplicating a whole block, and copying items between blocks, are not
+  supported here; whole-block duplication needs a host action.
+- Open question: ids, anchors and other unique attributes are copied
+  unchanged, so a duplicated item can repeat an `id`. No rewriting policy
+  exists yet.
 
 ## Troubleshooting and limitations
 

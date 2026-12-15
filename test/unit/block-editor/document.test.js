@@ -1106,6 +1106,63 @@ describe('block editor live HTML replacement adapter', () => {
     expect(latest().blocks[0].rows).to.have.length(2);
     expect(latest().blocks[0].rows[0].cells[0].fields[0].value).to.equal('Third');
   });
+  describe('duplicating an item', () => {
+    const writes = () => calls.filter(([action]) => action === 'sendHTML');
+    const duplicate = (rowIndex) => apply({ type: 'duplicateBlockRow', target: latest().selectedBlock, rowIndex });
+    const rowsOf = (selector) => [...new DOMParser().parseFromString(live, 'text/html').querySelector(selector).children];
+
+    it('inserts an exact copy of a div row, attributes included, below it in one write', async () => {
+      live = `<main><div><div class="cards">
+        <div class="first" data-id="a"><div class="media" data-align="left"><picture><img src="./media_1.png" alt="Alt"></picture></div><div><h3 id="t1">One</h3><p><strong><a href="/go">Go</a></strong></p></div></div>
+        <div><div><p>Media</p></div><div><h3>Two</h3></div></div></div></div></main>`;
+      select();
+      const [source, second] = rowsOf('.cards').map((row) => row.outerHTML);
+      await duplicate(0);
+      expect(writes()).to.have.length(1);
+      expect(rowsOf('.cards').map((row) => row.outerHTML)).to.deep.equal([source, source, second]);
+      expect(latest().blocks[0].rows.map((row) => row.cells[1].fields[0].value)).to.deep.equal(['One', 'One', 'Two']);
+    });
+    it('copies a table row with its row and cell attributes', async () => {
+      live = '<main><div><table><tr><td colspan="2">cards</td></tr><tr data-row="1"><td data-cell="a"><p>One</p></td><td><p>1</p></td></tr><tr><td><p>Two</p></td><td><p>2</p></td></tr></table></div></main>';
+      select();
+      await duplicate(1);
+      const rows = [...new DOMParser().parseFromString(live, 'text/html').querySelectorAll('tr')].map((row) => row.outerHTML);
+      expect(writes()).to.have.length(1);
+      expect(rows.slice(1)).to.deep.equal([
+        '<tr data-row="1"><td data-cell="a"><p>One</p></td><td><p>1</p></td></tr>',
+        '<tr><td><p>Two</p></td><td><p>2</p></td></tr>',
+        '<tr><td><p>Two</p></td><td><p>2</p></td></tr>',
+      ]);
+    });
+    it('refuses without writing when the copy would lose markup', async () => {
+      live = '<main><div><div class="cards"><div>Loose text<div><h3>One</h3></div></div></div></div></main>';
+      select();
+      await expectError(duplicate(0), 'NOT_LOSSLESS');
+      await expectError(duplicate(-1), 'INVALID_CHANGE');
+      await expectError(duplicate(4), 'INVALID_CHANGE');
+      expect(writes()).to.deep.equal([]);
+    });
+    it('refuses without writing when another row holds content outside its cells', async () => {
+      live = '<main><div><div class="cards"><div><div><p>Copy me</p></div></div><div>KEEP THIS TEXT<div><p>Other row</p></div></div></div></div></main>';
+      select();
+      await expectError(duplicate(0), 'NOT_LOSSLESS');
+      live = '<main><div><div class="cards">Stray<div><div><p>Copy me</p></div></div></div></div></main>';
+      select();
+      await expectError(duplicate(0), 'NOT_LOSSLESS');
+      expect(writes()).to.deep.equal([]);
+      expect(live).to.include('Stray');
+    });
+    it('still duplicates a clean block whose rows are separated by whitespace', async () => {
+      live = `<main><div><div class="cards">
+        <div><div><p>Copy me</p></div></div>
+        <div> <div><p>Other row</p></div> </div>
+      </div></div></main>`;
+      select();
+      await duplicate(0);
+      expect(writes()).to.have.length(1);
+      expect(rowsOf('.cards').map((row) => row.textContent.trim())).to.deep.equal(['Copy me', 'Copy me', 'Other row']);
+    });
+  });
   describe('rich cells (v2)', () => {
     const page = (...cells) => `<main><div><p>Keep</p><div class="hero"><div>${cells.map((cell) => `<div>${cell}</div>`).join('')}</div></div></div></main>`;
     const writes = () => calls.filter(([action]) => action === 'sendHTML');
