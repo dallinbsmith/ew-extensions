@@ -299,6 +299,41 @@
   border-radius: var(--s2-corner-radius-500);
 }
 
+.ew-block-field-section,
+.ew-block-field-group {
+  min-width: 0;
+  margin: 0;
+  padding: var(--s2-spacing-150, 12px);
+  border: 1px solid var(--s2-gray-300, #dadada);
+  border-radius: var(--s2-corner-radius-500, 8px);
+  font: inherit;
+}
+
+.ew-block-field-section > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.ew-block-field-section > summary:focus-visible {
+  outline: 2px solid var(--s2-focus-ring-color, currentColor);
+  outline-offset: 2px;
+}
+
+.ew-block-field-group > legend {
+  padding: 0 var(--s2-spacing-75, 4px);
+  overflow-wrap: anywhere;
+}
+
+.ew-block-field-section > .ew-block-field,
+.ew-block-field-group > .ew-block-field {
+  margin-top: var(--s2-spacing-300, 24px);
+}
+
+.ew-block-item-fields > .ew-block-field-section > .ew-block-field,
+.ew-block-item-fields > .ew-block-field-group > .ew-block-field {
+  margin-top: var(--s2-spacing-200, 16px);
+}
+
 .ew-block-field > nx-picker {
   width: 100%;
 }

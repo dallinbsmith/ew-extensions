@@ -459,6 +459,58 @@ describe('block editor live HTML replacement adapter', () => {
     ]);
   });
 
+  it('flattens containers and tabs into sectioned fields with names unique across the model', () => {
+    select();
+    const text = (name, selector, extra = {}) => ({ component: 'text', name, label: name, ...extra, ew: { selector } });
+    const theme = { component: 'select', name: 'classes', label: 'Theme', options: [{ name: 'Dark', value: 'dark' }] };
+    const model = {
+      id: 'cards',
+      ew: { version: 1 },
+      fields: [
+        {
+          component: 'container', name: 'content', label: ' Content ', description: ' Card text ', collapsible: true,
+          fields: [text('link', 'a', { condition: { var: 'alt' } }), theme],
+        },
+        { component: 'tab', label: 'Media' },
+        text('alt', 'img[alt]'),
+        { component: 'container', name: 'empty', label: 'Empty', fields: [] },
+      ],
+    };
+    const [link, alt, ...rest] = resolveModelFields(latest(), model);
+    expect(rest).to.deep.equal([]);
+    expect(link).to.include({ name: 'link', error: '', readOnly: false });
+    expect(link.condition).to.deep.equal({ var: 'alt' });
+    expect(link.section).to.deep.equal({
+      id: 'content', label: 'Content', description: 'Card text', collapsible: true,
+    });
+    expect(alt.section).to.deep.equal({
+      id: 'tab-1', label: 'Media', description: '', collapsible: true,
+    });
+    expect(modelVariantGroups(model).map(({ name }) => name)).to.deep.equal(['Theme']);
+    const errors = (fields) => resolveModelFields(latest(), { id: 'cards', ew: { version: 1 }, fields })
+      .map(({ label, error, section }) => [label, error, section?.id ?? null]);
+    expect(errors([
+      { component: 'container', name: 'box', label: 'Box', ew: { selector: 'a' }, fields: [text('link', 'a')] },
+      { component: 'container', name: 'list', label: 'List' },
+      { component: 'container', name: 'flag', label: 'Flag', collapsible: 'yes', fields: [] },
+      { component: 'container', label: 'Nameless', fields: [] },
+      { component: 'container', name: 'outer', label: 'Outer', fields: [{ component: 'tab', label: 'Inner tab' }] },
+      { component: 'container', name: 'plain', label: 'Plain', fields: [] },
+      { component: 'tab', label: ' ' },
+      text('alt', 'img[alt]'),
+      { component: 'container', name: 'alt', label: 'Twin', fields: [] },
+    ])).to.deep.equal([
+      ['Box', 'Unsupported model settings for container: ew.', null],
+      ['link', '', null],
+      ['List', 'A model container needs a fields list.', null],
+      ['Flag', 'Model collapsible must be true or false.', null],
+      ['Nameless', 'Model field names must start with a letter and use letters, digits, hyphens and at most one underscore.', null],
+      ['Inner tab', 'Model tabs must be top-level fields, not inside a container.', null],
+      [' ', 'Model fields need a non-empty label.', null],
+      ['alt', 'Model field names must be unique: alt', null],
+    ]);
+  });
+
   it('keeps ew.linkTypes on link href fields and rejects it elsewhere', () => {
     select();
     const resolve = (definition) => resolveModelFields(latest(), { id: 'cards', ew: { version: 1 }, fields: [definition] })[0];

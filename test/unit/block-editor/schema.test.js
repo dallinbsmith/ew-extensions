@@ -85,6 +85,59 @@ describe('block editor field settings', () => {
   });
 });
 
+describe('block editor field sections', () => {
+  const section = (rows, name = 'Hero', variant = '', label = 'title') => (
+    resolveFieldSchema(rows, name, variant).get(label)?.section);
+
+  it('reads a trimmed section from a case-insensitive header, keeping its inner spelling', () => {
+    expect(section([{ block: 'Hero', field: 'Title', ' SeCtion ': '  Main   Content  ' }])).to.equal('Main   Content');
+    expect(section([{ block: 'Hero', field: 'Title', SECTION: 2 }])).to.equal('2');
+    expect(resolveFieldSchema([{ block: 'Hero', field: 'Title', section: 'Content', help: 'Help' }], 'Hero', '')
+      .get('title')).to.deep.equal(settings({ help: 'Help', section: 'Content' }));
+  });
+
+  it('resolves section with the same block, variant, label and sheet-order precedence as other settings', () => {
+    const cases = [
+      [[{ block: 'all', section: 'All' }, { block: 'Hero', section: 'Named' }], '', 'Named'],
+      [[{ block: 'Hero', section: 'Named' }, { block: 'all', section: 'All' }], '', 'Named'],
+      [[{ block: 'all', variant: 'dark', section: 'All dark' }, { block: 'Hero', section: 'Named' }], 'dark', 'All dark'],
+      [[{ block: 'Hero', variant: 'dark', section: 'Named dark' }, { block: 'all', variant: 'dark', section: 'All dark' }],
+        'dark', 'Named dark'],
+      [[{ block: 'all', variant: 'dark, large', section: 'Two' }, { block: 'Hero', variant: 'dark', section: 'One' }],
+        'Large, DARK', 'Two'],
+      [[{ block: 'Hero', section: 'First' }, { block: 'hero', section: 'Second' }], '', 'Second'],
+      [[{ block: 'Hero', variant: 'dark', section: 'Dark' }], '', undefined],
+      [[{ block: 'Cards', section: 'Cards' }], '', undefined],
+    ];
+    cases.forEach(([rows, variant, expected]) => {
+      expect(section(rows.map((row) => ({ ...row, field: 'Title' })), 'Hero', variant), expected).to.equal(expected);
+    });
+    expect(section([{ block: 'Hero', field: '  TITLE ', section: 'Label' }, { block: 'Hero', field: 'Body', section: 'Other' }]))
+      .to.equal('Label');
+  });
+
+  it('treats blank and non-scalar cells as no assignment, so they inherit and never clear', () => {
+    expect(section([
+      { block: 'all', field: 'Title', section: 'Base' },
+      { block: 'Hero', field: 'Title', section: '   ' },
+      { block: 'Hero', variant: 'dark', field: 'Title', section: { text: 'object' } },
+      { block: 'Hero', variant: 'dark', field: 'Title', section: '' },
+      { block: 'Hero', variant: 'dark', field: 'Title', section: null },
+    ], 'Hero', 'dark')).to.equal('Base');
+  });
+
+  it('leaves the property off every entry that no row assigns a section', () => {
+    const schema = resolveFieldSchema([
+      { block: 'Hero', field: 'Title', help: 'Help', section: ' ' },
+      { block: 'Hero', field: 'Body', section: 'Main' },
+      { block: 'Hero', field: 'Note', section: ['Array'] },
+    ], 'Hero', '');
+    expect(schema.get('title')).to.deep.equal(settings({ help: 'Help' }));
+    expect(['title', 'note'].map((key) => Object.hasOwn(schema.get(key), 'section'))).to.deep.equal([false, false]);
+    expect(schema.get('body').section).to.equal('Main');
+  });
+});
+
 describe('block editor show-when', () => {
   it('reads show-when as trimmed raw text, present only when a cell sets it', () => {
     const rule = (rows) => resolveFieldSchema(rows, 'Hero', '').get('title')['show-when'];

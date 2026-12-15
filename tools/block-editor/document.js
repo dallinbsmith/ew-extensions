@@ -289,7 +289,7 @@ function classesGroup(definition) {
   return group ? { group } : { error: 'Model classes options need at least one value.' };
 }
 
-const modelClasses = (model) => (model?.fields ?? []).filter((definition) => (
+const modelClasses = (model) => flattenModel(model).definitions.filter((definition) => (
   isClassesField(definition) && typeof definition.label === 'string' && definition.label.trim()))
   .map(classesGroup);
 
@@ -301,6 +301,66 @@ export const modelTokenFields = (model) => modelClasses(model).map(({ toggle }) 
 const CHOICE_COMPONENTS = new Set(['select', 'radio-group']);
 const DEFAULT_TYPES = new Set(['string', 'number', 'boolean']);
 const MODEL_FIELD_NAME = /^[a-zA-Z][a-zA-Z0-9-]*(?:_[a-zA-Z0-9-]+)?$/;
+const SECTION = Symbol('section');
+const GROUP_ERROR = Symbol('group error');
+const GROUP_KEYS = {
+  container: new Set(['component', 'name', 'label', 'description', 'collapsible', 'fields']),
+  tab: new Set(['component', 'name', 'label']),
+};
+const flatModels = new WeakMap();
+
+function groupError(definition, top) {
+  const { component, name, label } = definition;
+  if (component === 'tab' && !top) return 'Model tabs must be top-level fields, not inside a container.';
+  const unsupported = Object.keys(definition).filter((key) => !GROUP_KEYS[component].has(key));
+  if (unsupported.length) return `Unsupported model settings for ${component}: ${unsupported.join(', ')}.`;
+  if (typeof label !== 'string' || !label.trim()) return 'Model fields need a non-empty label.';
+  if ((component === 'container' || name !== undefined) && (typeof name !== 'string' || !MODEL_FIELD_NAME.test(name))) {
+    return 'Model field names must start with a letter and use letters, digits, hyphens and at most one underscore.';
+  }
+  if (component === 'container' && !Array.isArray(definition.fields)) return 'A model container needs a fields list.';
+  if (definition.collapsible !== undefined && typeof definition.collapsible !== 'boolean') {
+    return 'Model collapsible must be true or false.';
+  }
+  return definition.description === undefined || typeof definition.description === 'string'
+    ? '' : 'Model description and placeholder must be text.';
+}
+
+// UE `container` and `tab` are layout only: their fields resolve as flat model fields, with names unique across
+// the whole model, and carry the innermost group as their section. A tab groups the top-level fields after it.
+function flattenModel(model) {
+  if (!model) return { definitions: [], names: [] };
+  if (flatModels.has(model)) return flatModels.get(model);
+  const names = [];
+  const walk = (definitions, outer, top) => {
+    let section = outer;
+    return definitions.flatMap((definition, index) => {
+      const component = definition?.component;
+      if (component !== 'container' && component !== 'tab') {
+        names.push(definition?.name);
+        return [section ? { ...definition, [SECTION]: section } : definition];
+      }
+      if (definition.name !== undefined) names.push(definition.name);
+      const error = groupError(definition, top);
+      const reported = error ? [{ label: definition.label, [GROUP_ERROR]: error }] : [];
+      const group = {
+        id: definition.name ?? `tab-${index}`,
+        label: typeof definition.label === 'string' ? definition.label.trim() : '',
+        description: definition.description?.trim?.() ?? '',
+        collapsible: component === 'tab' || definition.collapsible === true,
+      };
+      if (component === 'tab') {
+        section = error ? null : group;
+        return reported;
+      }
+      const members = Array.isArray(definition.fields) ? definition.fields : [];
+      return [...reported, ...walk(members, error ? section : group, false)];
+    });
+  };
+  const flat = { definitions: walk(model.fields ?? [], null, true), names };
+  flatModels.set(model, flat);
+  return flat;
+}
 
 // UE `validation` keys: lengths for text, numberMin/numberMax for the number component.
 function modelValidation(definition) {
@@ -608,10 +668,10 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       });
     });
   });
-  const names = model.fields.map((definition) => definition?.name);
-  const conditions = modelConditions(model.fields);
+  const { definitions, names } = flattenModel(model);
+  const conditions = modelConditions(definitions);
   const scopes = multi ? [...root.children] : [root];
-  const fields = scopes.flatMap((scope, itemIndex) => model.fields.flatMap((definition, index) => {
+  const resolveDefinition = (scope, itemIndex, definition, index) => {
     const invalid = (error) => ({
       key: `model-${model.id}-${multi ? `${itemIndex}-` : ''}${index}`,
       label: typeof definition?.label === 'string' ? definition.label : `Field ${index + 1}`,
@@ -622,6 +682,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       itemIndex: multi ? itemIndex : undefined,
       error,
     });
+    if (definition?.[GROUP_ERROR]) return invalid(definition[GROUP_ERROR]);
     if (!definition || typeof definition.label !== 'string' || !definition.label.trim()) {
       return invalid('Model fields need a non-empty label.');
     }
@@ -663,7 +724,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       return invalid(`Invalid selector: ${located}`);
     }
     const plan = (present) => planOptional(root, {
-      definitions: model.fields, index, itemIndex: multi ? itemIndex : undefined, present,
+      definitions, index, itemIndex: multi ? itemIndex : undefined, present,
     });
     if (!matches.length && optional) {
       return {
@@ -728,9 +789,12 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       ...(linkTypes.names ? { linkTypes: linkTypes.names } : {}),
       error: field.readOnly ? 'This content cannot be edited safely with the current controls.' : '',
     };
-  }));
+  };
+  const fields = scopes.flatMap((scope, itemIndex) => definitions.flatMap((definition, index) => (
+    [resolveDefinition(scope, itemIndex, definition, index)].flat()
+      .map((field) => (definition?.[SECTION] ? { ...field, section: definition[SECTION] } : field)))));
   fields.forEach((field) => {
-    const condition = field.name && model.fields.find((definition) => definition?.name === field.name)?.condition;
+    const condition = field.name && definitions.find((definition) => definition?.name === field.name)?.condition;
     if (condition !== undefined) field.condition = condition;
   });
   const richCells = fields.filter((field) => field.type === 'richtext' && field.target);

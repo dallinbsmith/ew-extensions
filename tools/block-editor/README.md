@@ -84,6 +84,18 @@ Unlisted content is preserved. Supported components are `text`, `textarea`,
 replacement only), `select` (dropdown) and `radio-group` (radio buttons). Optional
 `valueType` must be `number` for `number` and `string` otherwise.
 
+`container` and `tab` group fields for layout only; they bind no content and
+take no `ew` settings. A `container` needs a `name`, a `label` and a `fields`
+list, and may have a `description`. It shows as a labelled group, or as a
+collapsible section, open by default, with `"collapsible": true`. A `tab` takes
+a `label` and an optional `name`. The top-level fields after it, up to the next
+tab, show as one collapsible section, not as tabs. Tabs cannot go inside a
+container. Nested fields keep one flat namespace: names must be unique across
+the whole model, and conditions name a field directly. A field belongs to its
+innermost container. `classes` fields inside a container still appear with the
+variant controls. Open state is remembered as described for the fields sheet's
+`section` column in [Field settings](#field-settings).
+
 `select` and `radio-group` fields need exactly one source of choices: UE
 `options`, a list of `{ "name": "Label", "value": "stored" }` pairs, or
 `ew.options`, the key of a list in the library's `options` sheet (see
@@ -368,16 +380,16 @@ or defines an on/off switch that toggles a variant token, with its own label.
 Keep the blocks sheet first in the index; `fields` is an additional sheet, like
 `options`.
 
-| block | variant | field | type | help | placeholder | default | options | token | optional |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| all | | Title | | Keep titles under 60 characters. | | | | | |
-| hero | | Title | | | Enter a headline | | | | |
-| hero | dark | Call to action | textarea | Shown on the dark background. | | Learn more | | | |
-| hero, cards | dark, large | Title | | Use a short title on large dark blocks. | | | | | |
-| cards | | Tag | | Shown on the card corner. | Choose a size | m | Size | | |
-| hero | | Badge size | select | | | | Size | | |
-| hero | | Bleed | boolean | Extend to the edges. | | | | bleed | |
-| hero | | Scale | | Adjust the scale. | | 1.2 | | | yes |
+| block | variant | field | type | help | placeholder | default | options | token | optional | section |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| all | | Title | | Keep titles under 60 characters. | | | | | | |
+| hero | | Title | | | Enter a headline | | | | | Content |
+| hero | dark | Call to action | textarea | Shown on the dark background. | | Learn more | | | | Content |
+| hero, cards | dark, large | Title | | Use a short title on large dark blocks. | | | | | | |
+| cards | | Tag | | Shown on the card corner. | Choose a size | m | Size | | | Content |
+| hero | | Badge size | select | | | | Size | | | Appearance |
+| hero | | Bleed | boolean | Extend to the edges. | | | | bleed | | |
+| hero | | Scale | | Adjust the scale. | | 1.2 | | | yes | |
 
 - `block` is a comma-separated list of block names, or `all` for every block.
   Names are matched like block names elsewhere: case, spaces, hyphens and
@@ -387,6 +399,18 @@ Keep the blocks sheet first in the index; `fields` is an additional sheet, like
 - `field` matches a Fields label, ignoring case and extra spaces. Fields that share
   a label share its settings. Labels with no matching field are ignored, except
   switches, which need no Fields cell.
+- `section` is optional and assigns a field to a collapsible section, open by
+  default. Values are trimmed; a blank cell inherits an earlier assignment and
+  never clears it. Names ignore case and extra spaces for grouping; the first
+  configured member supplies the displayed spelling and position, even when
+  hidden by `show-when`. Fields keep metadata order inside each section;
+  unsectioned fields keep their existing positions. All-hidden sections are
+  omitted. Open state is remembered in memory per block name, variant tokens
+  and section name, shared by repeating items; switching away and back restores
+  it, but reloading does not. Sections apply only to ordinary block fields and
+  expanded repeating items, not optional-row fields, token switches or the
+  variant picker. This is layout only: collapsing keeps controls and unsaved
+  rich text drafts mounted, changes no content and adds no save operation.
 - `type` is optional. `text` keeps the field's current control. `textarea` shows a
   multi-line text box for a single-line text field. `number` only validates the
   value as a number; it does not change the control. A field that is already
@@ -542,7 +566,8 @@ keeps focus.
 **Inline messages and summary.** Issues appear below each control as soon as a
 block is selected and update as you type. Errors set `aria-invalid`; warnings are
 prefixed with `Warning: `. A summary at the top of the form lists every issue;
-activating one opens its repeating item if needed and focuses the control.
+activating one opens its repeating item and field section if needed before
+focusing the control.
 
 **Known limitation.** For dropdowns, the description (help, default and any
 off-list warning) and the validation attributes are set on the

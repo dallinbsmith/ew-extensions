@@ -3,7 +3,7 @@ import { normalizeBlockName } from './fields.js';
 // required/min/max/severity are validation rules; they stay absent until a valid cell sets them.
 const SETTINGS = [
   'type', 'help', 'placeholder', 'default', 'options', 'show-when', 'token', 'optional', 'required', 'min', 'max', 'severity',
-  'marks', 'styles',
+  'marks', 'styles', 'section',
 ];
 // `select` and `radio` only choose how a field with an option list is shown.
 // `number` only switches validation to numeric syntax and range; it does not change the control.
