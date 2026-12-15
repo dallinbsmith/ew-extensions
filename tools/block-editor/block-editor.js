@@ -33,6 +33,7 @@ import {
   isVariantGroupRow, getVariantGroups, getTokenFields, validateValue, projectModelConditions, projectShowWhen,
   groupBy,
 } from './schema.js';
+import { isVideoField, renderVideoPreview } from './video-field.js';
 
 const codeBase = new URL('.', import.meta.url).href.replace(/\/$/, '');
 await setConfig({ codeBase });
@@ -151,6 +152,10 @@ export class EwBlockProperties extends LitElement {
     this._fieldsGenerationRequested = false;
     this._session = new EditorSession();
     this._linkDrafts = new Map();
+    // Field key -> hrefs of the video the author opened a preview for; nothing loads before that.
+    // Keys are coordinates, so the hrefs bind the opt-in to that video, and _refresh clears it per block.
+    this._videoPreviews = new Map();
+    this._videoPending = new Map();
     this._linkView = null;
     this._documentBusy = false;
     this._documentOperation = null;
@@ -461,7 +466,7 @@ export class EwBlockProperties extends LitElement {
       this._dropLinkDrafts();
       this._linkView = view;
     }
-    const types = this._richConfig.linkTypes;
+    const types = this._linkTypes(field);
     let state = this._linkDrafts.get(field.key);
     if (!state || (!state.edited && (state.pair !== field.linkValue || state.types !== types))) {
       const base = { ...parseLink(field.href, types), style: field.buttonStyle ?? null };
@@ -476,8 +481,13 @@ export class EwBlockProperties extends LitElement {
     return state;
   }
 
-  _linkResult(state) {
-    return resolveLink(state.value, state.base, this._richConfig.linkTypes);
+  // A video is a plain URL: the site's link types describe its own destinations, not video files.
+  _linkTypes(field) {
+    return isVideoField(field) ? [] : this._richConfig.linkTypes;
+  }
+
+  _linkResult(field, state) {
+    return resolveLink(state.value, state.base, this._linkTypes(field));
   }
 
   _changeLink(field, state, property, value) {
@@ -486,8 +496,8 @@ export class EwBlockProperties extends LitElement {
     if (!state.edited) this._session.draft(field, 'linkValue', field.linkValue);
     state.edited = true;
     state.version += 1;
-    state.value = changeLink(state.value, property, value, this._richConfig.linkTypes);
-    const result = this._linkResult(state);
+    state.value = changeLink(state.value, property, value, this._linkTypes(field));
+    const result = this._linkResult(field, state);
     state.error = result.ok ? null : result;
     this._session.draft(field, 'linkValue', linkPair(result.ok ? result.href : null, state.value.style));
     this.requestUpdate();
@@ -496,23 +506,30 @@ export class EwBlockProperties extends LitElement {
   async _applyLink(field, owner, state) {
     if (!state.edited || this._linkDrafts.get(field.key) !== state
       || this._isHiddenKey(owner.key)) return null;
-    const result = this._linkResult(state);
+    const result = this._linkResult(field, state);
     state.error = result.ok ? null : result;
     this.requestUpdate();
     if (!result.ok) return null;
     const pair = linkPair(result.href, state.value.style);
     if (state.pending?.pair === pair) return null;
     const { version } = state;
+    // The author's own edit keeps their open preview: every href still being written counts, as the refresh
+    // can land first, then only the one the write settled on. A preview opened mid-write counts them too.
+    const inFlight = this._videoPending.get(field.key) ?? [];
+    this._videoPending.set(field.key, [...inFlight, result.href]);
+    if (this._isVideoPreviewOpen(field)) this._videoPreviews.get(field.key).add(result.href);
     const pending = { pair, promise: this._commitValue(field, 'linkValue', pair, 'setLink', owner) };
     state.pending = pending;
+    let written = null;
     try {
-      const written = await pending.promise;
+      written = await pending.promise;
       if (this._linkDrafts.get(field.key) === state && state.version === version
         && !this._session.drafts.has(`${targetKey(field.target)}:linkValue`)) {
         if (written || pair === state.pair) this._linkDrafts.delete(field.key);
       }
       return written;
     } finally {
+      this._settleVideoPreview(field.key, result.href, written);
       if (state.pending === pending) delete state.pending;
       this.requestUpdate();
     }
@@ -538,6 +555,7 @@ export class EwBlockProperties extends LitElement {
 
   _renderLinkField(field, owner, disabled) {
     const state = this._linkState(field);
+    const video = isVideoField(field);
     const { linkTypes: types, linkTypesError } = this._richConfig;
     const unknown = (field.linkTypes ?? []).filter((name) => !types.some((type) => type.name === name));
     return html`<div class="ew-block-link-group" id="ew-block-field-${field.key}-link-group"
@@ -546,10 +564,10 @@ export class EwBlockProperties extends LitElement {
       ${renderLinkControls({
         id: `ew-block-field-${field.key}`,
         value: state.value,
-        // Sidebar linked fields have no marks capability, so offer every declared variant.
-        buttons: field.buttonStyle === undefined ? undefined : this._richConfig.buttons,
+        // Sidebar linked fields have no marks capability, so offer every declared variant. A video keeps its style.
+        buttons: field.buttonStyle === undefined || video ? undefined : this._richConfig.buttons,
         linkTypes: state.offered,
-        linkTypesError: [linkTypesError, unknown.length ? `Unknown link types: ${unknown.join(', ')}.` : '']
+        linkTypesError: video ? '' : [linkTypesError, unknown.length ? `Unknown link types: ${unknown.join(', ')}.` : '']
           .filter(Boolean).join(' '),
         disabled: disabled || field.readOnly,
         error: state.error,
@@ -579,6 +597,49 @@ export class EwBlockProperties extends LitElement {
         ${this._renderAltField(field, disabled, locked)}
       </div>
       ${notes}`;
+  }
+
+  _isVideoPreviewOpen(field) {
+    return this._videoPreviews.get(field.key)?.has(field.href) ?? false;
+  }
+
+  _settleVideoPreview(key, href, written) {
+    const rest = [...(this._videoPending.get(key) ?? [])];
+    if (rest.includes(href)) rest.splice(rest.indexOf(href), 1);
+    if (rest.length) this._videoPending.set(key, rest);
+    else this._videoPending.delete(key);
+    const accepted = this._videoPreviews.get(key);
+    if (!accepted) return;
+    if (written) this._videoPreviews.set(key, new Set([href, ...rest]));
+    else if (!rest.includes(href)) accepted.delete(href);
+  }
+
+  _toggleVideoPreview(field) {
+    if (this._isVideoPreviewOpen(field)) this._videoPreviews.delete(field.key);
+    else this._videoPreviews.set(field.key, new Set([field.href, ...(this._videoPending.get(field.key) ?? [])]));
+    this.requestUpdate();
+  }
+
+  // Only the link's href is edited; a cell without a link keeps its text control and says why.
+  _renderVideoField(field, disabled, locked) {
+    if (field.href === undefined) {
+      return html`${this._renderTextField(field, disabled, undefined, locked)}
+        <p class="ew-block-field-help">No video link in this cell. Link the video URL in the document to edit it here.</p>`;
+    }
+    const id = `ew-block-field-${field.key}`;
+    const open = this._isVideoPreviewOpen(field);
+    const result = this._linkResult(field, this._linkState(field));
+    const { describedBy, notes } = this._renderFieldNotes(field);
+    return html`
+      <span id="${id}-label" class="ew-block-field-label">${field.label}</span>
+      <div role="group" aria-labelledby="${id}-label">${this._renderLinkField(field, field, locked)}</div>
+      ${field.modelField ? this._fieldValidation(field.key, describedBy).notes : nothing}
+      ${notes}
+      <button type="button" class="nx-form-btn-secondary ew-video-preview-toggle"
+        aria-label=${open ? `Hide ${field.label} preview` : `Preview ${field.label}`}
+        aria-expanded=${open ? 'true' : 'false'} aria-controls=${open ? `${id}-preview` : nothing}
+        @click=${() => this._toggleVideoPreview(field)}>${open ? 'Hide preview' : 'Preview'}</button>
+      ${open ? renderVideoPreview({ id: `${id}-preview`, label: field.label, href: result.ok ? result.href : field.href }) : nothing}`;
   }
 
   _chooseImage(field, event) {
@@ -891,6 +952,7 @@ export class EwBlockProperties extends LitElement {
       this._fieldsGenerationRequested = false;
       // A lone item (e.g. one row of touts) opens so its fields show without an extra click.
       this._expandedItems = new Set(block?.rows.length === 1 ? [0] : []);
+      this._videoPreviews = new Map();
       // Rich text drafts and editors are per target; they do not follow the author to another block.
       this._richTarget += 1;
       this._dropLinkDrafts((draft) => draft.rich);
@@ -2157,10 +2219,13 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     const image = field.type === 'image' ? this._renderFieldNotes(field) : null;
     const validation = image ? this._fieldValidation(field.key, image.describedBy) : null;
     let control = nothing;
-    if (field.modelField && field.property === 'href') control = this._renderModelLink(field, locked);
-    else if (this._isModelAlt(field)) control = this._renderModelAlt(field, disabled, locked);
+    if (field.modelField && field.property === 'href') {
+      control = isVideoField(field) ? this._renderVideoField(field, disabled, locked)
+        : this._renderModelLink(field, locked);
+    } else if (this._isModelAlt(field)) control = this._renderModelAlt(field, disabled, locked);
     else if (field.type === 'text' || (field.modelField && field.property !== 'value')) {
-      control = this._renderTextField(field, disabled, undefined, locked);
+      control = isVideoField(field) ? this._renderVideoField(field, disabled, locked)
+        : this._renderTextField(field, disabled, undefined, locked);
     }
     if (field.type === 'list') control = this._renderListField(field, disabled, locked);
     if (field.type === 'richtext') control = this._renderRichField(field);

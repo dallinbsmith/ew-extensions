@@ -529,6 +529,24 @@ describe('block editor live HTML replacement adapter', () => {
     ]);
   });
 
+  it('marks ew.kind video on a text link href and rejects it elsewhere', () => {
+    select();
+    const resolve = (definition) => resolveModelFields(latest(), { id: 'cards', ew: { version: 1 }, fields: [definition] })[0];
+    const video = (ew, component = 'text') => ({
+      component, name: 'clip', label: 'Clip', ew: { selector: 'a[href]', kind: 'video', ...ew },
+    });
+    expect(resolve(video())).to.include({ error: '', property: 'href', kind: 'video' });
+    expect(resolve({ component: 'text', name: 'clip', label: 'Clip', ew: { selector: 'a[href]' } })).to.not.have.property('kind');
+    expect([
+      video({ kind: 'audio' }), video({ selector: 'a' }), video({}, 'textarea'), video({ linkTypes: ['external'] }),
+    ].map((entry) => resolve(entry).error)).to.deep.equal([
+      'Model ew.kind must be "video".',
+      'Model ew.kind "video" needs a text component and a selector ending in [href].',
+      'Model ew.kind "video" needs a text component and a selector ending in [href].',
+      'Model ew.kind "video" cannot be combined with ew.linkTypes.',
+    ]);
+  });
+
   it('maps required, validation and ew.severity to validation rules and rejects invalid ones', () => {
     select();
     const field = (extra, ew = {}) => ({

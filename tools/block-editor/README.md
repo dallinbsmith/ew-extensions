@@ -157,6 +157,10 @@ types to the listed names, such as `["internal", "external"]`; a link's current
 type stays offered so it never changes on its own. A name the settings file does
 not list is reported in the field.
 
+Add `"kind": "video"` to `ew` on a `text` field whose selector ends in `[href]` to
+edit the link as a [video](#video): a URL box and a Preview button, with no link
+types or button style. It cannot be combined with `ew.linkTypes`.
+
 A field whose `ew.selector` selects an image's `alt`, such as `img[alt]`, edits it with
 an Alt text box and a Decorative checkbox; Decorative writes an empty `alt`.
 An image field has no alt controls or missing-alt warning of its own, so add an
@@ -420,7 +424,9 @@ Keep the blocks sheet first in the index; `fields` is an additional sheet, like
   `options` sheet. `boolean` with a `token` shows an on/off switch that adds or
   removes that variant token in the block header (see below). It does not store
   a true/false value in a cell and never changes a content field with the same
-  label, so give the switch its own label. Any other value is ignored for now.
+  label, so give the switch its own label. `video` edits the destination of a
+  field's link as a video URL (see [Video](#video)). Any other value is ignored
+  for now.
 - `options` is optional. It names a `key` on the `options` sheet, and any text
   field then offers only that list's choices, ahead of a key/value row's own key.
   If the key has no choices, the field keeps the control it would have without
@@ -632,6 +638,38 @@ on the block, preferring fields that fit the block, then any fields, then no
 settings still use the full variant. **Generate fields** targets the selected
 variant, and a fallback example's broken metadata is never offered for
 **Repair fields**.
+
+#### Video
+
+Set `type` to `video` on a field whose cell holds one link to the video, as EDS
+video blocks are authored. The sidebar shows the field label, one **URL** input
+and a **Preview** button.
+
+| block | variant | field | type | help |
+| --- | --- | --- | --- | --- |
+| video | | Video | video | Paste the video URL. |
+
+- Only the link's `href` is written. Its text, button style and any surrounding
+  markup are kept. The site's link types do not apply: the URL is checked like a
+  plain link (`http`, `https`, `mailto`, `tel` or a relative link, with no
+  whitespace) and an invalid URL shows an error and writes nothing.
+- **Preview** loads nothing until you select it. A direct `https` link to a
+  `.mp4`, `.webm` or `.mov` file opens a native player with controls that
+  never autoplays, with `preload="none"` so the browser is asked not to
+  download the video until you play it. Any other
+  absolute URL, such as a YouTube or Vimeo page, gets an **Open video** link in a
+  new tab instead; the sidebar never embeds third-party players. A relative link
+  has no preview.
+- A cell with no link keeps its text control, with a note to link the video URL
+  in the document. The sidebar does not create the link.
+- Only text fields use the type. Images (including a picture wrapped in a video
+  link) and lists keep their controls. Poster and title stay separate fields.
+
+Open questions, not handled yet: choosing or uploading a video (host asset
+picker, AEM Assets / Dynamic Media, a provider such as Wistia), provider embeds
+and thumbnails as a poster default, whether a site's CSP or CORS settings allow
+the preview player to load from its video host, and whether the link text
+should follow the URL when it is the URL itself.
 
 #### Rich text
 
@@ -902,6 +940,7 @@ to another block updates the sidebar, and moving outside all blocks clears it.
 
 | Task | How |
 | --- | --- |
+| Edit a video link | Change the **URL** of a `video` field and move focus away. Select **Preview** to check it (see [Video](#video)). |
 | Edit text or links | Change the field and move focus away to apply it. Simple links expose their text and destination. Rich text fields are the exception: select **Save changes** (see [Rich text](#rich-text)). |
 | Change a configured value | Select an option from its dropdown or radio buttons. |
 | Change the variant | Use the variant group controls, on/off switches, or **Variant** when no groups are configured to update the block's variant tokens (`Name (token, token)`). Groups and switches keep other tokens. |

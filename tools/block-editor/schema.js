@@ -7,7 +7,7 @@ const SETTINGS = [
 ];
 // `select` and `radio` only choose how a field with an option list is shown.
 // `number` only switches validation to numeric syntax and range; it does not change the control.
-const TYPES = new Set(['text', 'textarea', 'select', 'radio', 'boolean', 'number', 'richtext']);
+const TYPES = new Set(['text', 'textarea', 'select', 'radio', 'boolean', 'number', 'richtext', 'video']);
 const SCALARS = new Set(['string', 'number', 'boolean']);
 const FLAGS = new Map([
   ...['true', 'yes', 'y', '1', 'x'].map((value) => [value, true]),

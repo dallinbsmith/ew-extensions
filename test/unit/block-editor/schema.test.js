@@ -40,6 +40,11 @@ describe('block editor field settings', () => {
       .to.equal('');
   });
 
+  it('accepts the video type in any case', () => {
+    expect(resolveFieldSchema([{ block: 'Hero', field: 'Clip', type: ' Video ' }], 'Hero', '').get('clip').type)
+      .to.equal('video');
+  });
+
   it('applies a variant row only when all of its tokens are present', () => {
     const rows = [{ block: 'Hero', variant: 'Dark, Text-Start, dark', field: 'Title', help: 'Variant' }];
     expect(help(rows, 'Hero', 'text_start, wide, DARK')).to.equal('Variant');

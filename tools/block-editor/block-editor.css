@@ -77,6 +77,21 @@
   color: var(--s2-red-800, #a32119);
 }
 
+.ew-video-preview-toggle {
+  margin-top: var(--s2-spacing-100, 8px);
+}
+
+/* With preload="none" the player knows no size until played, so it gets a fixed 16:9 box. */
+.ew-video-preview {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  margin-top: var(--s2-spacing-100, 8px);
+  border-radius: var(--s2-corner-radius-100, 4px);
+  background: var(--s2-gray-900, #1d1d1d);
+}
+
 .ew-block-empty-state {
   display: flex;
   flex-direction: column;

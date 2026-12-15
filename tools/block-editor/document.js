@@ -225,7 +225,7 @@ export const MODEL_FIELD_KEYS = new Set([
   'condition',
 ]);
 export const MODEL_FIELD_EW_KEYS = new Set([
-  'selector', 'default', 'options', 'optional', 'template', 'severity', 'marks', 'styles', 'linkTypes',
+  'selector', 'default', 'options', 'optional', 'template', 'severity', 'marks', 'styles', 'linkTypes', 'kind',
 ]);
 const MODEL_COMPONENTS = new Set(['text', 'textarea', 'number', 'richtext', 'reference', 'select', 'radio-group']);
 const RICH_UNSUPPORTED = ['placeholder', 'required', 'validation'];
@@ -433,6 +433,18 @@ function modelLinkTypes(definition, href) {
   const valid = Array.isArray(names) && names.length && names.every((name) => typeof name === 'string' && name.trim());
   if (!valid) return { error: 'Model ew.linkTypes must be a list of link type names.' };
   return { names: [...new Set(names.map((name) => name.trim()))] };
+}
+
+// `ew.kind: "video"` edits a link's URL as a video (URL box plus Preview) instead of offering link types.
+function modelKind(definition, href) {
+  const kind = definition.ew?.kind;
+  if (kind === undefined) return {};
+  if (kind !== 'video') return { error: 'Model ew.kind must be "video".' };
+  if (!href || definition.component !== 'text') {
+    return { error: 'Model ew.kind "video" needs a text component and a selector ending in [href].' };
+  }
+  if (definition.ew.linkTypes !== undefined) return { error: 'Model ew.kind "video" cannot be combined with ew.linkTypes.' };
+  return { kind };
 }
 
 // UE `options` lists choices inline; `ew.options` names a list in the library options sheet instead.
@@ -773,6 +785,8 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
     if (!compatible) return invalid('The model component and selected content or attribute do not match.');
     const linkTypes = modelLinkTypes(definition, link && attribute === 'href');
     if (linkTypes.error) return invalid(linkTypes.error);
+    const kind = modelKind(definition, link && attribute === 'href');
+    if (kind.error) return invalid(kind.error);
     const property = { alt: 'alt', href: 'href' }[attribute] || 'value';
     return {
       ...field,
@@ -787,6 +801,7 @@ export function resolveModelFields(snapshot, model, { multi = false } = {}) {
       property,
       multiline: definition.component === 'textarea' || field.multiline,
       ...(linkTypes.names ? { linkTypes: linkTypes.names } : {}),
+      ...(kind.kind ? { kind: kind.kind } : {}),
       error: field.readOnly ? 'This content cannot be edited safely with the current controls.' : '',
     };
   };

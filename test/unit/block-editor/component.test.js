@@ -834,6 +834,210 @@ describe('block editor sidebar workflow', () => {
       expect([linkWrites(), ...errorOn('href')]).to.deep.equal([
         [{ type: 'setLink', target: fieldTarget, href: 'tel:+12025550100' }], false, 0, false]);
     });
+
+    describe('video fields', () => {
+      const VIDEO = 'https://cdn.example/clips/a.mp4';
+      const showVideo = (html, schema = { label: 'CTA', type: 'video' }) => {
+        show(html);
+        element._fieldSchema = new Map(schema ? [['cta', schema]] : []);
+        paint();
+      };
+      const toggle = () => group().querySelector('.ew-video-preview-toggle');
+      const media = () => [...element.shadowRoot.querySelectorAll('video, iframe, embed, object')];
+      const openPreview = async () => {
+        moveFocus(toggle());
+        await sendKeys({ press: 'Enter' });
+        paint();
+      };
+
+      it('shows the label, one plain URL input and a closed Preview button, ignoring link types and style', () => {
+        showVideo(`<p><strong><a href="${VIDEO}">Watch</a></strong></p>`);
+        const labelId = group().querySelector('[role=group]').getAttribute('aria-labelledby');
+        expect([
+          element.shadowRoot.getElementById(labelId).textContent.trim(),
+          [...group().querySelectorAll('input, select, textarea')].map((input) => input.name),
+          control('href').value, control('href').labels[0].textContent.trim(),
+          toggle().textContent.trim(), toggle().getAttribute('aria-label'), toggle().getAttribute('aria-expanded'),
+          media().length,
+        ]).to.deep.equal(['CTA', ['href'], VIDEO, 'URL', 'Preview', 'Preview CTA', 'false', 0]);
+      });
+
+      it('writes only the href, keeping the link text and its wrappers', async () => {
+        showVideo(`<p><strong><a href="${VIDEO}">Watch</a></strong></p>`);
+        expect([control('variant'), control('link-type')], 'no style or type to change').to.deep.equal([null, null]);
+        fill({ href: ' https://cdn.example/clips/b.webm ' });
+        await leave();
+        expect(writes.flatMap((request) => request.changes)).to.deep.equal([
+          { type: 'setLink', target: fieldTarget, href: 'https://cdn.example/clips/b.webm' }]);
+        expect(stored).to.equal('<p><strong><a href="https://cdn.example/clips/b.webm">Watch</a></strong></p>');
+      });
+
+      it('rejects a URL the link policy refuses, with a linked error and no write', async () => {
+        for (const bad of ['javascript:alert(1)', 'https:///clip.mp4', 'a b.mp4']) {
+          showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+          fill({ href: bad });
+          await leave();
+          expect([linkWrites(), ...errorOn('href'), !!control('link-type')], bad).to.deep.equal([[], true, 1, true, false]);
+        }
+      });
+
+      it('plays only a direct https file after a keyboard Preview, never autoplaying or embedding', async () => {
+        showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+        await openPreview();
+        const [video] = media();
+        expect([media().length, video.localName, video.getAttribute('src'), video.controls, video.preload,
+          video.autoplay, video.paused, video.getAttribute('aria-label'), toggle().getAttribute('aria-expanded'),
+          toggle().textContent.trim()]).to.deep.equal([1, 'video', VIDEO, true, 'none', false, true, 'CTA preview',
+          'true', 'Hide preview']);
+        // The preview follows a valid draft before it is written.
+        enter('href', 'https://cdn.example/clips/c.MOV?v=2');
+        expect(media()[0].getAttribute('src')).to.equal('https://cdn.example/clips/c.MOV?v=2');
+        toggle().click();
+        paint();
+        expect([media().length, toggle().getAttribute('aria-expanded')]).to.deep.equal([0, 'false']);
+      });
+
+      it('opens a preview only for the video the author chose, not one on another document at the same key', async () => {
+        showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+        await openPreview();
+        expect([media().length, toggle().getAttribute('aria-expanded')]).to.deep.equal([1, 'true']);
+        // Page two has its own video in the same block, row, cell and field position.
+        stored = '<p><a href="https://cdn.example/clips/other.mp4">Watch</a></p>';
+        revision += 1;
+        sdk.callback({ ...describeStored(), documentId: 'doc-b' });
+        paint();
+        expect([media().length, toggle().getAttribute('aria-expanded'), toggle().textContent.trim()])
+          .to.deep.equal([0, 'false', 'Preview']);
+        // Even the same URL on another document waits for the author's own Preview.
+        await openPreview();
+        sdk.callback({ ...describeStored(), documentId: 'doc-c' });
+        paint();
+        expect([media().length, toggle().getAttribute('aria-expanded')]).to.deep.equal([0, 'false']);
+      });
+
+      it('closes the preview when a different video arrives at the same key in the same document', async () => {
+        showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+        await openPreview();
+        // e.g. an earlier block was deleted and another video block shifted to this index.
+        showVideo('<p><a href="https://cdn.example/clips/shifted.mp4">Watch</a></p>');
+        expect([media().length, toggle().getAttribute('aria-expanded')]).to.deep.equal([0, 'false']);
+        await openPreview();
+        expect([media().length, media()[0].getAttribute('src'), toggle().getAttribute('aria-expanded')])
+          .to.deep.equal([1, 'https://cdn.example/clips/shifted.mp4', 'true']);
+        // The same video re-rendered stays open until the author hides it.
+        showVideo('<p><a href="https://cdn.example/clips/shifted.mp4">Watch</a></p>');
+        expect(toggle().getAttribute('aria-expanded')).to.equal('true');
+        toggle().click();
+        paint();
+        expect([media().length, toggle().getAttribute('aria-expanded')]).to.deep.equal([0, 'false']);
+      });
+
+      it("keeps the author's preview open across their own URL edit, even when the refresh beats the write", async () => {
+        const NEXT = 'https://cdn.example/clips/b.webm';
+        showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+        await openPreview();
+        const { promise: gate, resolve: release } = Promise.withResolvers();
+        sdk.actions.applyChanges = async (request) => {
+          writes.push(request);
+          request.changes.forEach((change) => { if (change.type === 'setLink') write(change); });
+          revision = request.revision + 1;
+          const next = describeStored();
+          sdk.callback(next);
+          await gate;
+          return { ...next, reply: next };
+        };
+        enter('href', NEXT);
+        moveFocus(element.shadowRoot.querySelector('.ew-block-name'));
+        for (let tick = 0; tick < 20 && !writes.length; tick += 1) await flush(); // eslint-disable-line no-await-in-loop
+        paint();
+        const state = () => [linkWrites().map((change) => change.href), media().length,
+          media()[0]?.getAttribute('src'), toggle().getAttribute('aria-expanded')];
+        expect(state(), 'refreshed before the write resolves').to.deep.equal([[NEXT], 1, NEXT, 'true']);
+        release();
+        await settle();
+        paint();
+        expect(state(), 'after the write resolves').to.deep.equal([[NEXT], 1, NEXT, 'true']);
+        // Once the write settles, only its href keeps the opt-in: the old video coming back live closes it.
+        showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+        expect([media().length, toggle().getAttribute('aria-expanded')]).to.deep.equal([0, 'false']);
+      });
+
+      it('keeps a preview opened while the URL write is in flight open once that write lands', async () => {
+        const NEXT = 'https://cdn.example/clips/b.webm';
+        showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+        const { promise: gate, resolve: release } = Promise.withResolvers();
+        sdk.actions.applyChanges = async (request) => {
+          writes.push(request);
+          await gate;
+          request.changes.forEach((change) => { if (change.type === 'setLink') write(change); });
+          revision = request.revision + 1;
+          const next = describeStored();
+          sdk.callback(next);
+          return { ...next, reply: next };
+        };
+        enter('href', NEXT);
+        moveFocus(element.shadowRoot.querySelector('.ew-block-name'));
+        for (let tick = 0; tick < 20 && !writes.length; tick += 1) await flush(); // eslint-disable-line no-await-in-loop
+        paint();
+        await openPreview();
+        expect([media().length, media()[0]?.getAttribute('src')], 'opened on the draft').to.deep.equal([1, NEXT]);
+        release();
+        await settle();
+        paint();
+        expect([media().length, media()[0]?.getAttribute('src'), toggle().getAttribute('aria-expanded')])
+          .to.deep.equal([1, NEXT, 'true']);
+      });
+
+      it("keeps the author's preview open while their URL write is in flight, and after it fails", async () => {
+        showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+        await openPreview();
+        const { promise: gate, resolve: release } = Promise.withResolvers();
+        sdk.actions.applyChanges = async (request) => {
+          writes.push(request);
+          await gate;
+          throw Object.assign(new Error('Stale'), { code: 'STALE_REVISION' });
+        };
+        enter('href', 'https://cdn.example/clips/b.webm');
+        moveFocus(element.shadowRoot.querySelector('.ew-block-name'));
+        for (let tick = 0; tick < 20 && !writes.length; tick += 1) await flush(); // eslint-disable-line no-await-in-loop
+        paint();
+        expect([writes.length, media().length, toggle().getAttribute('aria-expanded')], 'in flight')
+          .to.deep.equal([1, 1, 'true']);
+        release();
+        await settle();
+        showVideo(`<p><a href="${VIDEO}">Watch</a></p>`);
+        expect([media().length, toggle().getAttribute('aria-expanded')], 'after the write fails')
+          .to.deep.equal([1, 'true']);
+      });
+
+      it('offers a plain link, not an embed, for provider pages and non-https files', async () => {
+        for (const href of ['https://www.youtube.com/watch?v=abc', 'https://vimeo.com/1', 'http://cdn.example/a.mp4']) {
+          showVideo(`<p><a href="${href}">Watch</a></p>`);
+          if (toggle().getAttribute('aria-expanded') === 'false') await openPreview();
+          const link = group().querySelector('a[target="_blank"]');
+          expect([media().length, link.textContent.trim(), link.href, link.rel], href)
+            .to.deep.equal([0, 'Open video', href, 'noopener noreferrer']);
+        }
+        showVideo('<p><a href="/media/a.mp4">Watch</a></p>');
+        await openPreview();
+        expect([media().length, group().querySelector('a[target="_blank"]'), group().textContent.includes('No preview')])
+          .to.deep.equal([0, null, true]);
+      });
+
+      it('keeps the text control and explains when the cell has no link', () => {
+        showVideo(`<p>${VIDEO}</p>`);
+        expect([[...group().querySelectorAll('input')].map((input) => input.value), toggle(),
+          group().textContent.includes('No video link in this cell')]).to.deep.equal([[VIDEO], null, true]);
+      });
+
+      it('leaves a linked field without the video type unchanged', () => {
+        [null, { label: 'CTA', type: '' }].forEach((schema) => {
+          showVideo(`<p><a href="${VIDEO}">Watch</a></p>`, schema);
+          expect([group().querySelectorAll('input:not([name])').length, !!control('link-type'), toggle()])
+            .to.deep.equal([1, true, null]);
+        });
+      });
+    });
   });
 
   it('does not render saving text while a document operation is pending', () => {
@@ -1757,6 +1961,37 @@ describe('block editor sidebar workflow', () => {
         await element._applyLink(destination, destination, state);
       } finally { element._apply = apply; }
       expect(sent).to.include({ type: 'setLink', href: 'https://example.com' });
+    });
+
+    it('edits a model link with ew.kind video as a URL with a preview and no link types', async () => {
+      settings = { links: ENTRIES };
+      response = () => Response.json([{
+        ...model[0],
+        fields: [{
+          component: 'text', name: 'clip', label: 'Clip', validation: { maxLength: 3 }, ew: { selector: 'a[href]', kind: 'video' },
+        }],
+      }]);
+      await selectHero();
+      const [clip] = element._fields;
+      element._validation = element._readValidation();
+      const dom = renderDom(element._renderField(clip));
+      expect([
+        [...dom.querySelectorAll('input, select, textarea')].map((input) => input.name),
+        dom.querySelector('.ew-video-preview-toggle')?.textContent.trim(),
+        dom.querySelector('.ew-link-config-error'),
+        dom.querySelector('.ew-block-field-issues')?.textContent.trim(),
+      ]).to.deep.equal([['href'], 'Preview', null, 'Use 3 characters or fewer.']);
+      const group = dom.querySelector('[role="group"]');
+      expect(dom.getElementById(group.getAttribute('aria-labelledby')).textContent).to.equal('Clip');
+      let sent;
+      const apply = element._apply;
+      element._apply = async (request, change) => { sent = change; return {}; };
+      try {
+        const state = element._linkState(clip);
+        element._changeLink(clip, state, 'destination', 'https://cdn.example/clip.mp4');
+        await element._applyLink(clip, clip, state);
+      } finally { element._apply = apply; }
+      expect(sent).to.include({ type: 'setLink', href: 'https://cdn.example/clip.mp4' });
     });
 
     it('edits alt, text and destination independently through the guarded source adapter', async () => {
