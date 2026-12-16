@@ -8,9 +8,29 @@ export const normalizeForSlashMenu = (value) => value?.toLowerCase().trim().repl
 export const targetKey = (target) => JSON.stringify(target);
 export const sameTarget = (a, b) => !!a && !!b && a.attribute === b.attribute && a.index === b.index;
 
-const richField = (cell) => ({
-  type: 'richtext', value: cell.html, target: cell.richTarget, readOnly: cell.richReadOnly,
-});
+const RICH_UNREADABLE = "This content is read-only: it has formatting or elements the rich text editor can't keep.";
+const inspections = new WeakMap();
+
+// Parsing a cell is costly and fields are resolved on every render, so the last results are kept per codec.
+function inspectRich(inspectCell, html) {
+  if (!inspections.has(inspectCell)) inspections.set(inspectCell, new Map());
+  const cache = inspections.get(inspectCell);
+  if (!cache.has(html)) {
+    if (cache.size >= 64) cache.delete(cache.keys().next().value);
+    cache.set(html, inspectCell(html, { source: 'live' }));
+  }
+  return cache.get(html);
+}
+
+// A rich cell's value is its canonical key; until the codec loads, it is read-only and has no value.
+function richValue(cell, rich) {
+  if (!rich?.inspectCell) return { value: '', readOnly: true };
+  const result = inspectRich(rich.inspectCell, cell.html);
+  return result.ok ? { value: result.key, readOnly: false } : { value: '', readOnly: true, reason: RICH_UNREADABLE };
+}
+
+const richField = (cell, rich) => ({ type: 'richtext', target: cell.richTarget, ...richValue(cell, rich) });
+const isRichTarget = (target) => target?.cellIndex !== undefined && target.fieldIndex === undefined;
 
 const richCellKey = (multi, rowIndex, cellIndex) => `${multi ? '*' : rowIndex}-${cellIndex}`;
 
@@ -29,7 +49,7 @@ function projectRows(rows, rich) {
   return rows.map((row, rowIndex) => ({
     ...row,
     cells: row.cells.map((cell, cellIndex) => (
-      cells.has(richCellKey(rich.multi, rowIndex, cellIndex)) ? { ...cell, fields: [richField(cell)] } : cell
+      cells.has(richCellKey(rich.multi, rowIndex, cellIndex)) ? { ...cell, fields: [richField(cell, rich)] } : cell
     )),
   }));
 }
@@ -133,18 +153,16 @@ const ROW_ERRORS = {
 
 const MISMATCH = 'This field does not match the selected block structure.';
 
-const resolveRichField = (definition, cell, matches, fallbackKey) => ({
+const resolveRichField = (definition, cell, matches, fallbackKey, rich) => ({
   ...definition,
+  ...(matches ? richValue(cell, rich) : { value: '', readOnly: true }),
   key: matches ? targetKey(cell.richTarget) : fallbackKey,
   target: matches ? cell.richTarget : null,
-  value: matches ? cell.html : '',
-  readOnly: !matches || cell.richReadOnly,
-  uses: matches ? cell.richUses : [],
   items: [],
   error: matches ? '' : MISMATCH,
 });
 
-function resolveMappedFields(block, definitions, map) {
+function resolveMappedFields(block, definitions, map, rich) {
   return definitions.flatMap((definition) => {
     if (map.absent.has(definition.rowIndex)) return [];
     const pageRowIndex = map.bindings.has(definition.rowIndex) ? map.bindings.get(definition.rowIndex) : null;
@@ -153,7 +171,7 @@ function resolveMappedFields(block, definitions, map) {
     const rowState = { pageRowIndex, rowStatus: row ? 'present' : 'invalid', itemIndex: undefined };
     if (definition.type === 'richtext') {
       const matches = row?.cells.length === definition.cellCount && !!cell?.richTarget;
-      const field = resolveRichField(definition, cell, matches, `row-${definition.key}`);
+      const field = resolveRichField(definition, cell, matches, `row-${definition.key}`, rich);
       return [{ ...field, ...rowState, error: row ? field.error : ROW_ERRORS.invalid }];
     }
     const fields = matchFieldCount(cell?.fields || [], definition.fieldCount);
@@ -179,10 +197,10 @@ function resolveMappedFields(block, definitions, map) {
   });
 }
 
-export function resolveBlockFields(block, definitions, { itemIndex = 0 } = {}) {
+export function resolveBlockFields(block, definitions, { itemIndex = 0, rich = null } = {}) {
   if (!block) return [];
   const map = mapBlockRows(block, definitions);
-  if (map) return resolveMappedFields(block, definitions, map);
+  if (map) return resolveMappedFields(block, definitions, map, rich);
   return definitions.map((definition) => {
     const rowIndex = definition.multi ? itemIndex : definition.rowIndex;
     const row = block.rows[rowIndex];
@@ -191,7 +209,7 @@ export function resolveBlockFields(block, definitions, { itemIndex = 0 } = {}) {
       const matches = (definition.multi || block.rows.length === definition.rowCount)
         && row?.cells.length === definition.cellCount && !!cell?.richTarget;
       return {
-        ...resolveRichField(definition, cell, matches, `${rowIndex}-${definition.key}`),
+        ...resolveRichField(definition, cell, matches, `${rowIndex}-${definition.key}`, rich),
         itemIndex: definition.multi ? itemIndex : undefined,
       };
     }
@@ -403,10 +421,11 @@ export class EditorSession {
     const key = `${targetKey(field.target)}:${property}`;
     const draft = this.drafts.get(key);
     if (value === (draft?.base ?? field[property])) {
-      if (!draft || draft.value === value) this.drafts.delete(key);
+      // A rich draft always saves its latest value, so returning to the base discards it.
+      if (!draft || draft.value === value || isRichTarget(draft.target)) this.drafts.delete(key);
       return null;
     }
-    if (!draft) return { key, request: this.capture(field.target), snapshot: this.snapshot };
+    if (!draft) return { key, request: this.capture(field.target), snapshot: this.snapshot, conflict: false };
     const unchanged = this._rebase(draft);
     return {
       key,
@@ -417,25 +436,46 @@ export class EditorSession {
     };
   }
 
-  acknowledge(edit, property, value) {
+  // Acknowledges a write against the host's exact reply, not the latest live document, so a newer
+  // collaborator value stays a conflict for anything still waiting.
+  acknowledge(edit, property, value, reply) {
     const draft = this.drafts.get(edit.key);
     if (!draft || draft !== edit.draft) return false;
-    const snapshot = projectSnapshot(this.snapshot, this.rich);
-    const current = snapshotField(snapshot, draft.target);
-    // DA rewrites rich markup as it stores it, so for rich text the stored value becomes the base.
-    // Plain text must come back exactly as sent; anything else is someone else's edit.
-    if (!current || current.readOnly || (current.type !== 'richtext' && current[property] !== value)) return false;
+    const projected = projectSnapshot(reply, this.rich);
+    const current = snapshotField(projected, draft.target);
+    // Rich text goes through acknowledgeRich. Plain text must come back exactly as sent; anything
+    // else is someone else's edit.
+    if (!current || current.readOnly || current[property] !== value) return false;
     const own = { target: draft.target, property, value: current[property] };
-    if (!canIdentifyField(projectSnapshot(edit.snapshot, this.rich), snapshot, draft.target, own)) return false;
+    if (!canIdentifyField(projectSnapshot(edit.snapshot, this.rich), projected, draft.target, own)) return false;
+    this._settle(edit, draft, reply, own, draft.value === value);
+    return true;
+  }
+
+  // Acknowledges a rich write against the host's exact reply, not the latest live document: the
+  // reply's value becomes the base, and the draft goes unless newer typing is waiting.
+  acknowledgeRich(edit, { reply, richAck }) {
+    const draft = this.drafts.get(edit.key);
+    if (!draft || draft !== edit.draft || !richAck.received.ok) return false;
+    const own = { target: draft.target, property: 'value', value: richAck.received.key };
+    // The reply must hold this same field: same block, row and cell, with everything else as it was sent.
+    const projected = projectSnapshot(reply, this.rich);
+    const field = snapshotField(projected, draft.target);
+    if (!field || field.readOnly || field.value !== own.value
+      || !canIdentifyField(projectSnapshot(edit.snapshot, this.rich), projected, draft.target, own)) return false;
+    this._settle(edit, draft, reply, own, draft.value === richAck.sentKey || draft.value === own.value);
+    return true;
+  }
+
+  _settle(edit, draft, reply, own, done) {
     draft.base = own.value;
-    Object.assign(draft, this.capture(draft.target), { snapshot: this.snapshot });
-    if (draft.value === value) this.drafts.delete(edit.key);
+    Object.assign(draft, this.capture(draft.target, reply), { snapshot: reply });
+    if (done) this.drafts.delete(edit.key);
     this.drafts.forEach((pending) => {
       if (pending === draft) return;
       const ownEdit = pending.revision === edit.request.revision
         && pending.liveBlockSignature === edit.request.liveBlockSignature ? own : undefined;
       this._rebase(pending, ownEdit);
     });
-    return true;
   }
 }
