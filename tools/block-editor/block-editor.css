@@ -28,6 +28,43 @@
   margin: var(--s2-spacing-100, 8px) 0;
 }
 
+.ew-block-link-group .ew-link-controls {
+  display: grid;
+  gap: var(--s2-spacing-75, 6px);
+  min-width: 0;
+  margin-top: var(--s2-spacing-100, 8px);
+  overflow-wrap: anywhere;
+}
+
+.ew-block-link-group .ew-link-controls :is(input, select) {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  padding: var(--s2-spacing-75, 6px);
+  border: 1px solid var(--s2-gray-500, #909090);
+  border-radius: var(--s2-corner-radius-100, 4px);
+  background: var(--s2-gray-50, white);
+  color: var(--s2-gray-900, #1d1d1d);
+  font: inherit;
+}
+
+.ew-block-link-group .ew-link-controls :is(input, select):focus-visible {
+  outline: 2px solid var(--s2-focus-ring-color, #0265dc);
+  outline-offset: 2px;
+}
+
+.ew-block-link-group .ew-link-controls :is(input, select):disabled {
+  opacity: 0.5;
+}
+
+.ew-block-link-group :where(.ew-link-controls) p {
+  margin: 0;
+}
+
+.ew-block-link-group .ew-link-error {
+  color: var(--s2-red-800, #a32119);
+}
+
 .ew-block-empty-state {
   display: flex;
   flex-direction: column;

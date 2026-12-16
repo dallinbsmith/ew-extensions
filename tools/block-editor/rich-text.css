@@ -137,14 +137,18 @@
 }
 
 .ew-rich-text-toolbar :is(button, select):focus-visible,
-.ew-rich-text-form :is(button, input):focus-visible {
+.ew-rich-text-form :is(button, input, select):focus-visible {
   outline: 2px solid var(--rt-focus);
   outline-offset: 1px;
 }
 
-.ew-rich-text-form {
+.ew-rich-text-form,
+.ew-link-controls {
   display: grid;
   gap: 6px;
+}
+
+.ew-rich-text-form {
   padding: 10px 12px;
   border-block-end: 1px solid var(--rt-border);
   background: var(--rt-subtle);
@@ -154,67 +158,28 @@
   margin: 0;
 }
 
-.ew-rich-text-form label,
-.ew-rich-text-variants legend {
+.ew-link-controls p {
+  font-size: var(--rt-small);
+  color: var(--rt-muted);
+}
+
+.ew-rich-text-form label {
   font-size: var(--rt-small);
   font-weight: 600;
   color: var(--rt-label);
 }
 
-.ew-rich-text-form input[type='text'] {
+.ew-rich-text-form :is(input[type='text'], select) {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
   block-size: 32px;
   padding-inline: 8px;
   border: 1px solid var(--rt-border-strong);
   border-radius: var(--rt-radius);
   background: var(--rt-surface);
-  font: inherit;
-}
-
-.ew-rich-text-variants {
-  display: grid;
-  gap: 4px;
-  min-inline-size: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.ew-rich-text-variants legend {
-  margin-block-end: 4px;
-  padding: 0;
-}
-
-.ew-rich-text-segments {
-  display: flex;
-  padding: 2px;
-  border-radius: var(--rt-radius);
-  background: var(--s2-gray-200, #e9e9e9);
-}
-
-.ew-rich-text-segments label {
-  flex: 1;
-  padding-block: 4px;
-  border-radius: calc(var(--rt-radius) - 2px);
-  color: var(--rt-muted);
-  text-align: center;
-  cursor: pointer;
-}
-
-.ew-rich-text-segments label:has(:checked) {
-  background: var(--rt-surface);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 15%);
   color: var(--rt-text);
-}
-
-.ew-rich-text-segments label:has(:focus-visible) {
-  outline: 2px solid var(--rt-focus);
-  outline-offset: 1px;
-}
-
-.ew-rich-text-segments input {
-  position: absolute;
-  opacity: 0;
-  pointer-events: none;
+  font: inherit;
 }
 
 .ew-rich-text-actions {
@@ -241,7 +206,7 @@
   color: var(--rt-surface);
 }
 
-.ew-rich-text-form .nx-input-error-msg {
+.ew-rich-text-form :is(.ew-link-error, .ew-link-config-error) {
   color: var(--s2-red-900, #d31510);
   font-size: var(--rt-small);
 }

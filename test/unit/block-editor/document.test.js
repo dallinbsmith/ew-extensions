@@ -1,6 +1,6 @@
 import { expect } from '@esm-bundle/chai';
 import { createDocumentActions, describeBlock, MAX_IMAGE_BYTES } from '../../../tools/block-editor/document.js';
-import { EditorSession } from '../../../tools/block-editor/fields.js';
+import { EditorSession, linkPair } from '../../../tools/block-editor/fields.js';
 import { getTokenFields, hasToken, replaceTokens } from '../../../tools/block-editor/schema.js';
 import { configureLibrary, loadBlockLibrary, resetBlockLibraryCache } from '../../../tools/block-editor/library.js';
 
@@ -155,8 +155,8 @@ describe('block editor live HTML replacement adapter', () => {
       expect(variant.dom.rows[0].textContent).to.equal('cards (compact)');
       expect(variant.dom.rows[1].textContent).to.equal('Template');
       expect(calls.filter(([action]) => action === 'fetch')).to.deep.equal([
-        ['fetch', 'https://main--site--org.aem.live/library.json', undefined],
-        ['fetch', 'https://main--site--org.aem.live/library/cards.plain.html', undefined],
+        ['fetch', 'https://main--site--org.aem.live/library.json', { cache: 'no-cache' }],
+        ['fetch', 'https://main--site--org.aem.live/library/cards.plain.html', { cache: 'no-cache' }],
       ]);
     } finally {
       window.fetch = originalFetch;
@@ -326,6 +326,102 @@ describe('block editor live HTML replacement adapter', () => {
       const before = live;
       await expectError(apply({ type: 'setText', target: target(), value: 'No' }), 'READ_ONLY');
       expect(live).to.equal(before);
+    }
+    expect(calls).to.have.length(0);
+  });
+  // A-12: every link field carries one [href, button style] pair; null marks a link that cannot be a button.
+  const fieldAt = (fieldIndex = 0) => latest().blocks[0].rows[0].cells[0].fields[fieldIndex];
+  const cardHtml = () => new DOMParser().parseFromString(live, 'text/html').querySelector('.cards > div > div');
+  it('describes each link with its pair, reading bare decorators around or inside it as the button style', () => {
+    [
+      ['<p> <a href="/x">L</a> </p>', ''],
+      ['<p><b><a href="/x">L</a></b></p>', 'strong'],
+      ['<p><i><a href="/x">L</a></i></p>', 'em'],
+      ['<p><strong><em><a href="/x">L</a></em></strong></p>', 'em strong'],
+      ['<p><strong><a href="/x"><em>L</em></a></strong></p>', 'em strong'],
+      ['<p><strong class="x"><a href="/x">L</a></strong></p>', null],
+      ['<p><span><a href="/x">L</a></span></p>', null],
+      ['<h3><strong><a href="/x">L</a></strong></h3>', null],
+    ].forEach(([html, style]) => {
+      live = original.replace('<h3>Unique title</h3>', html);
+      select();
+      expect([fieldAt().readOnly, fieldAt().linkValue], html).to.deep.equal([false, linkPair('/x', style)]);
+    });
+  });
+
+  it('gives list item links a pair without a button style, and plain text none', () => {
+    live = original.replace('<li>One</li>', '<li><a href="/item">One</a></li>');
+    select();
+    expect(fieldAt(2).items[0].linkValue).to.equal(linkPair('/item', null));
+    expect(fieldAt(0)).not.to.have.property('linkValue');
+    expect(fieldAt(1).linkValue).to.equal(linkPair('/old', ''));
+  });
+
+  it('writes a button style as its wrappers, replacing the old ones and keeping the rest of the block', async () => {
+    const link = '<a href="/old" title="T">Link label</a>';
+    const written = '<a href="/new" title="T">Link label</a>';
+    for (const [before, buttonStyle, after] of [
+      [`<p>${link}</p>`, 'em strong', `<p><em><strong>${written}</strong></em></p>`],
+      [`<p><em><strong>${link}</strong></em></p>`, '', `<p>${written}</p>`],
+      [`<p><strong><em>${link}</em></strong></p>`, 'strong', `<p><strong>${written}</strong></p>`],
+      ['<p><a href="/old" title="T"><strong>Link label</strong></a></p>', 'em', `<p><em>${written}</em></p>`],
+    ]) {
+      live = original.replace('<p><a href="/old">Link label</a></p>', before);
+      select();
+      await apply({
+        type: 'setLink', target: target({ fieldIndex: 1 }), href: '/new', buttonStyle,
+      });
+      expect(cardHtml().children[1].outerHTML).to.equal(after);
+      expect(fieldAt(1).linkValue).to.equal(linkPair('/new', buttonStyle));
+    }
+    expect(cardHtml().children[0].outerHTML).to.equal('<h3>Unique title</h3>');
+    expect(live).to.include('Keep outside content').and.include('<li>One</li>').and.include('/media.png');
+    expect(calls).to.have.length(4);
+  });
+
+  it('keeps the wrappers as they are on an href-only or same-style write, and an empty fragment on a style-only write', async () => {
+    live = original.replace('<p><a href="/old">Link label</a></p>', '<p><b><a href="/old" title="T">Link label</a></b></p>');
+    select();
+    await apply({ type: 'setLink', target: target({ fieldIndex: 1 }), href: '/new' });
+    expect(cardHtml().children[1].outerHTML).to.equal('<p><b><a href="/new" title="T">Link label</a></b></p>');
+    await apply({
+      type: 'setLink', target: target({ fieldIndex: 1 }), href: '/next', buttonStyle: 'strong',
+    });
+    expect(cardHtml().children[1].outerHTML).to.equal('<p><b><a href="/next" title="T">Link label</a></b></p>');
+    live = original.replace('<p><a href="/old">Link label</a></p>', '<p><a href="/docs#">Link label</a></p>');
+    select();
+    await apply({
+      type: 'setLink', target: target({ fieldIndex: 1 }), href: '/docs#', buttonStyle: 'strong',
+    });
+    expect(cardHtml().children[1].outerHTML).to.equal('<p><strong><a href="/docs#">Link label</a></strong></p>');
+  });
+
+  it('still edits the href of links that cannot be buttons', async () => {
+    live = original.replace('<h3>Unique title</h3>', '<h3><strong><a href="/h" title="T">Heading</a></strong></h3>')
+      .replace('<li>One</li>', '<li><a href="/item">One</a></li>');
+    select();
+    await apply({ type: 'setLink', target: target(), href: '/heading' });
+    await apply({ type: 'setLink', target: target({ fieldIndex: 2, itemIndex: 0 }), href: '/other' });
+    expect(cardHtml().children[0].outerHTML).to.equal('<h3><strong><a href="/heading" title="T">Heading</a></strong></h3>');
+    expect(live).to.include('<li><a href="/other">One</a></li>');
+  });
+
+  it('refuses unsafe hrefs and impossible styles before changing anything', async () => {
+    live = original.replace('<h3>Unique title</h3>', '<h3><a href="/h">Heading</a></h3>')
+      .replace('<li>One</li>', '<li><a href="/item">One</a></li>');
+    select();
+    const before = live;
+    const writes = [
+      [1, { href: '//evil.test/a' }], [1, { href: 'https://user@example.com/' }], [1, { href: '/a\nb' }],
+      [1, { href: 'JAVASCRIPT:x' }], [1, { href: 'data:text/html,x' }], [1, { href: 'vbscript:x' }],
+      [1, { href: '/new', buttonStyle: 'underline' }],
+      [0, { href: '/new', buttonStyle: 'strong' }], [0, { href: '/new', buttonStyle: '' }],
+      [{ fieldIndex: 2, itemIndex: 0 }, { href: '/new', buttonStyle: 'em' }],
+    ];
+    for (const [where, change] of writes) {
+      const at = typeof where === 'number' ? { fieldIndex: where } : where;
+      await expectError(apply({ type: 'setLink', target: target(at), ...change }), 'INVALID_CHANGE');
+      expect(live, JSON.stringify(change)).to.equal(before);
     }
     expect(calls).to.have.length(0);
   });

@@ -1,8 +1,8 @@
 import { expect } from '@esm-bundle/chai';
 import {
   parseVariants, getBlockTableHtml, getBlockFieldTemplate, getBlockVariantOptions,
-  getBlockVariantChoices, configureLibrary, loadBlockLibrary, loadStylesheet, resetBlockLibraryCache,
-  getMultiBlockTemplateRow,
+  getBlockVariantChoices, configureLibrary, loadBlockLibrary, loadSiteSettings, loadStylesheet, resetBlockLibraryCache,
+  siteSettingsUrl, getMultiBlockTemplateRow,
 } from '../../../tools/block-editor/library.js';
 import {
   getConfig, validateBase, isLocalHost, setAdminEnvironment, ADMIN_URLS,
@@ -36,7 +36,7 @@ describe('block editor library authentication', () => {
       const requests = [];
       window.fetch = async (url, options) => {
         const authorization = new Headers(options?.headers).get('Authorization');
-        requests.push({ url, authorization });
+        requests.push({ url, authorization, cache: options?.cache });
         const authenticated = url === indexUrl ? index.authenticated : template.authenticated;
         if (authenticated && authorization !== 'Bearer test-token') return new Response('', { status: 401 });
         if (!authenticated && authorization) throw new Error('Public libraries must not receive Authorization.');
@@ -57,12 +57,12 @@ describe('block editor library authentication', () => {
       expect(loaded.blocks).to.have.length(1);
       expect(loaded.warnings).to.deep.equal([]);
       expect(requests).to.deep.equal([
-        { url: indexUrl, authorization: index.authenticated ? 'Bearer test-token' : null },
-        { url: templateUrl, authorization: template.authenticated ? 'Bearer test-token' : null },
+        { url: indexUrl, authorization: index.authenticated ? 'Bearer test-token' : null, cache: 'no-cache' },
+        { url: templateUrl, authorization: template.authenticated ? 'Bearer test-token' : null, cache: 'no-cache' },
       ]);
       expect(sdkCalls).to.deep.equal([
-        ...(index.authenticated ? [{ url: indexUrl, options: { noRedirect: true } }] : []),
-        ...(template.authenticated ? [{ url: templateUrl, options: { noRedirect: true } }] : []),
+        ...(index.authenticated ? [{ url: indexUrl, options: { noRedirect: true, cache: 'no-cache' } }] : []),
+        ...(template.authenticated ? [{ url: templateUrl, options: { noRedirect: true, cache: 'no-cache' } }] : []),
       ]);
     });
   });
@@ -146,6 +146,7 @@ describe('block editor library fields sheet', () => {
 
   [
     [loadStylesheet, 'styles/preview.css', 'p { color: red; }', 401, (sheet) => sheet.cssRules[0].cssText],
+    [loadSiteSettings, 'tools/block-editor/settings.json', '{"links":[]}', 500, JSON.stringify],
   ].forEach(([load, path, body, failStatus, read]) => {
     it(`${load.name} fetches once per URL, with DA authentication on DA content, and keeps a failure until reset`, async () => {
       const href = `https://content.da.live/org/site/${path}`;
@@ -164,8 +165,35 @@ describe('block editor library fields sheet', () => {
       resetBlockLibraryCache();
       const [first, second] = await Promise.all([load(href), load(href)]);
       expect([first === second, read(first)]).to.deep.equal([true, body]);
-      expect(calls).to.deep.equal([[href, { noRedirect: true }], [href, { noRedirect: true }]]);
+      expect(calls).to.deep.equal([[href, { noRedirect: true, cache: 'no-cache' }], [href, { noRedirect: true, cache: 'no-cache' }]]);
     });
+  });
+
+  it('finds the settings file at a fixed path on the site code origin, over https only', () => {
+    const path = '/tools/block-editor/settings.json';
+    expect(siteSettingsUrl('org', 'site', { ref: 'main', live: 'https://da.live' }))
+      .to.equal(`https://main--site--org.aem.live${path}`);
+    expect(siteSettingsUrl('org', 'site', { ref: 'feature-1' })).to.equal(`https://feature-1--site--org.aem.live${path}`);
+    expect(siteSettingsUrl('org', 'site', { ref: 'local', live: 'https://local.test:3000' }))
+      .to.equal(`https://local.test:3000${path}`);
+    expect(siteSettingsUrl('org', 'site', { ref: 'local', live: 'http://localhost:3000' })).to.equal('');
+    ['x.evil.test/', 'a@b', 'a/b', '', undefined].forEach((ref) => {
+      expect(siteSettingsUrl('org', 'site', { ref }), String(ref)).to.equal('');
+      expect(siteSettingsUrl(ref, 'site', { ref: 'main' }), String(ref)).to.equal('');
+    });
+  });
+
+  it('reads a 404 or a settings request the browser blocks as no file, but keeps other errors', async () => {
+    const href = 'https://content.da.live/org/site/tools/block-editor/settings.json';
+    configureLibrary({ daFetch: async () => new Response('', { status: 404 }) });
+    expect(await loadSiteSettings(href)).to.equal(undefined);
+    resetBlockLibraryCache();
+    let error = new TypeError('Failed to fetch');
+    configureLibrary({ daFetch: async () => { throw error; } });
+    expect(await loadSiteSettings(href)).to.equal(undefined);
+    resetBlockLibraryCache();
+    error = new Error('Signed out');
+    expect(await loadSiteSettings(href).then(() => '', (failed) => failed.message)).to.equal('Signed out');
   });
 
   it('leaves no unhandled rejection when nobody waits for a failed stylesheet', async () => {

@@ -1,6 +1,7 @@
-import { normalizeBlockName } from './fields.js';
+import { linkPair, normalizeBlockName } from './fields.js';
 import { getBlockTableHtml } from './library.js';
 import { splitTokens } from './schema.js';
+import { safeHref } from './rich-html.js';
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
@@ -70,15 +71,64 @@ function textContainer(element) {
   return container;
 }
 
+const DECORATOR_TAGS = 'strong, b, em, i';
+// Innermost first: `em strong` is stored as <em><strong><a>.
+const BUTTON_WRAPPERS = new Map([['', []], ['strong', ['strong']], ['em', ['em']], ['em strong', ['strong', 'em']]]);
+const isBareDecorator = (node) => node?.nodeType === Node.ELEMENT_NODE && node.matches(DECORATOR_TAGS)
+  && !node.attributes.length;
+const isTextOrBreak = (node) => node.nodeType === Node.TEXT_NODE || node.nodeName === 'BR';
+const contentOf = (node) => [...node.childNodes]
+  .filter((child) => child.nodeType !== Node.TEXT_NODE || child.textContent.trim());
+const onlyChild = (node) => {
+  const children = contentOf(node);
+  return children.length === 1 ? children[0] : null;
+};
+
+// Bare decorators from `node` up to `root`, each the only content of its parent; `null` if anything else is there.
+function wrappersOutside(node, root) {
+  const parent = node.parentElement;
+  if (onlyChild(parent) !== node) return null;
+  if (parent === root) return [];
+  const rest = isBareDecorator(parent) ? wrappersOutside(parent, root) : null;
+  return rest && [parent, ...rest];
+}
+
+// Bare decorators nested inside `node` down to its text; `null` if anything else is there.
+function wrappersInside(node) {
+  if (!node.children.length || contentOf(node).every(isTextOrBreak)) return [];
+  const child = onlyChild(node);
+  const rest = isBareDecorator(child) ? wrappersInside(child) : null;
+  return rest && [child, ...rest];
+}
+
+// The bare decorators around a paragraph's only link, outside it or inside it around its text, which make it
+// a button. `null` when anything else is in the way.
+function linkDecorators(element, link) {
+  const outer = element.matches('p') ? wrappersOutside(link, element) : null;
+  const inner = outer && wrappersInside(link);
+  return inner && [...outer, ...inner];
+}
+
+const BUTTON_MARKS = [['em', 'em, i'], ['strong', 'strong, b']];
+
+// A link's href and stored pair, plus its button style when bare decorators make it a button.
+function describeLink(element, link, readOnly) {
+  const href = link.getAttribute('href') || '';
+  const decorators = readOnly ? null : linkDecorators(element, link);
+  if (!decorators) return { href, linkValue: linkPair(href) };
+  const buttonStyle = BUTTON_MARKS.filter(([, tags]) => decorators.some((node) => node.matches(tags)))
+    .map(([mark]) => mark).join(' ');
+  return { href, linkValue: linkPair(href, buttonStyle), buttonStyle };
+}
+
 function describeField(element, target) {
-  const image = element.matches('img') ? element : element.querySelector('img');
-  if (image) {
-    const images = element.matches('img') ? [element] : [...element.querySelectorAll('img')];
+  const images = element.matches('img') ? [element] : [...element.querySelectorAll('img')];
+  if (images.length) {
     return {
       type: 'image',
       tagName: element.tagName,
-      value: image.getAttribute('src') || '',
-      alt: image.alt,
+      value: images[0].getAttribute('src') || '',
+      alt: images[0].alt,
       target,
       readOnly: images.length !== 1 || !!element.textContent.trim(),
     };
@@ -97,15 +147,15 @@ function describeField(element, target) {
   const link = links.length === 1 ? links[0] : null;
   const editable = textContainer(link || container);
   const readOnly = links.length > 1 || [...editable.children].some((child) => child.tagName !== 'BR')
-    || (link && text(container.textContent) !== text(link.textContent));
+    || (!!link && text(container.textContent) !== text(link.textContent));
   return {
     type: 'text',
     tagName: element.tagName,
     value: [...editable.childNodes].map((node) => (node.nodeName === 'BR' ? '\n' : node.textContent)).join(''),
-    ...(link ? { href: link.getAttribute('href') || '' } : {}),
+    ...(link && describeLink(element, link, readOnly)),
     multiline: !!editable.querySelector('br'),
     target,
-    readOnly: !!readOnly,
+    readOnly,
   };
 }
 
@@ -227,12 +277,23 @@ function applyChange(table, change, codec, richValue) {
   } else if (change.type === 'setText' && descriptor.type === 'text') {
     replaceText(textContainer(element.matches('a') ? element : element.querySelector('a') || element), change.value);
   } else if (change.type === 'setLink' && descriptor.href !== undefined) {
-    const { protocol } = new URL(change.href, 'https://example.invalid/');
-    // eslint-disable-next-line no-script-url -- This is a rejection list, not a navigable URL.
-    if (['javascript:', 'data:', 'vbscript:'].includes(protocol)) {
-      throw fail('INVALID_CHANGE', 'Unsupported link protocol.');
+    const { buttonStyle } = change;
+    if (!safeHref(change.href) || (buttonStyle !== undefined
+      && (descriptor.buttonStyle === undefined || !BUTTON_WRAPPERS.has(buttonStyle)))) {
+      throw fail('INVALID_CHANGE', 'Unsupported link destination or button style.');
     }
-    (element.matches('a') ? element : element.querySelector('a')).setAttribute('href', change.href);
+    const link = element.matches('a') ? element : element.querySelector('a');
+    link.setAttribute('href', change.href);
+    if (buttonStyle !== undefined && buttonStyle !== descriptor.buttonStyle) {
+      linkDecorators(element, link).forEach((node) => node.replaceWith(...node.childNodes));
+      const slot = link.ownerDocument.createTextNode('');
+      link.replaceWith(BUTTON_WRAPPERS.get(buttonStyle).reduce((inner, tag) => {
+        const wrapper = link.ownerDocument.createElement(tag);
+        wrapper.append(inner);
+        return wrapper;
+      }, slot));
+      slot.replaceWith(link);
+    }
   } else if (change.type === 'changeList' && descriptor.type === 'list') {
     const items = [...element.children];
     if (change.from === null) {

@@ -6,12 +6,15 @@ import {
 } from './config.js';
 import { createDocumentActions, IMAGE_FILE_TYPES } from './document.js';
 import { createImagePreviews } from './image-preview.js';
+import { changeLink, parseLink, resolveLink } from './rich-html.js';
+import { renderLinkControls } from './link-editor.js';
 import {
-  normalizeBlockName, buildBlockFieldDefinitions, resolveBlockFields,
+  normalizeBlockName, buildBlockFieldDefinitions, resolveBlockFields, targetKey,
   processBlockOptions, resolveFieldOptions, sameTarget, blockFieldStructure, EditorSession, richProjection,
+  linkPair, readLinkPair,
 } from './fields.js';
 import {
-  previewWarning, richCapabilities, richConfig, withPreview,
+  previewWarning, richCapabilities, richConfig, withPreview, withSiteSettings,
 } from './rich-config.js';
 import {
   mapBlockRows, planRowInsertion, planRowRemoval, describeExtraRows, rowDefaultValues,
@@ -19,7 +22,7 @@ import {
 import {
   configureLibrary, loadBlockLibrary, loadBlockOptions, resetBlockLibraryCache,
   resetBlockOptionsCache, isMultiBlock, getMultiBlockTemplateRow,
-  getBlockFieldTemplate, getBlockVariantChoices, loadStylesheet,
+  getBlockFieldTemplate, getBlockVariantChoices, loadSiteSettings, loadStylesheet, siteSettingsUrl,
   tryFieldDefinitions,
 } from './library.js';
 import {
@@ -123,6 +126,8 @@ export class EwBlockProperties extends LitElement {
     this._generateFieldsContext = null;
     this._fieldsGenerationRequested = false;
     this._session = new EditorSession();
+    this._linkDrafts = new Map();
+    this._linkView = null;
     this._documentBusy = false;
     this._documentOperation = null;
     this._fieldWriteQueue = Promise.resolve();
@@ -331,13 +336,114 @@ export class EwBlockProperties extends LitElement {
 
   _discardDrafts() {
     this._session.drafts.clear();
+    this._linkDrafts.clear();
     this._fieldError = '';
     this._fieldErrorCode = '';
     this._refresh();
   }
 
-  _commitLink(field, href) {
-    return this._commitValue(field, 'href', href, 'setLink');
+  _dropLinkDrafts(alsoDrop = () => false) {
+    this._linkDrafts.clear();
+    this._session.drafts.forEach((draft, key) => {
+      if (draft.property === 'linkValue' || alsoDrop(draft)) this._session.drafts.delete(key);
+    });
+  }
+
+  _linkState(field) {
+    const view = this._viewContext();
+    if (!sameView(this._linkView, view)) {
+      this._dropLinkDrafts();
+      this._linkView = view;
+    }
+    const types = this._richConfig.linkTypes;
+    let state = this._linkDrafts.get(field.key);
+    if (!state || (!state.edited && (state.pair !== field.linkValue || state.types !== types))) {
+      const base = { ...parseLink(field.href, types), style: field.buttonStyle ?? null };
+      state = {
+        base, value: { ...base }, pair: field.linkValue, types, version: 0, edited: false, error: null,
+      };
+      this._linkDrafts.set(field.key, state);
+    }
+    return state;
+  }
+
+  _linkResult(state) {
+    return resolveLink(state.value, state.base, this._richConfig.linkTypes);
+  }
+
+  _changeLink(field, state, property, value) {
+    if (this._linkDrafts.get(field.key) !== state || this._disabled || field.readOnly
+      || state.value[property] === value) return;
+    if (!state.edited) this._session.draft(field, 'linkValue', field.linkValue);
+    state.edited = true;
+    state.version += 1;
+    state.value = changeLink(state.value, property, value, this._richConfig.linkTypes);
+    const result = this._linkResult(state);
+    state.error = result.ok ? null : result;
+    this._session.draft(field, 'linkValue', linkPair(result.ok ? result.href : null, state.value.style));
+    this.requestUpdate();
+  }
+
+  async _applyLink(field, owner, state) {
+    if (!state.edited || this._linkDrafts.get(field.key) !== state
+      || this._isHiddenKey(owner.key)) return null;
+    const result = this._linkResult(state);
+    state.error = result.ok ? null : result;
+    this.requestUpdate();
+    if (!result.ok) return null;
+    const pair = linkPair(result.href, state.value.style);
+    if (state.pending?.pair === pair) return null;
+    const { version } = state;
+    const pending = { pair, promise: this._commitValue(field, 'linkValue', pair, 'setLink', owner) };
+    state.pending = pending;
+    try {
+      const written = await pending.promise;
+      if (this._linkDrafts.get(field.key) === state && state.version === version
+        && !this._session.drafts.has(`${targetKey(field.target)}:linkValue`)) {
+        if (written || pair === state.pair) this._linkDrafts.delete(field.key);
+      }
+      return written;
+    } finally {
+      if (state.pending === pending) delete state.pending;
+      this.requestUpdate();
+    }
+  }
+
+  _leaveLink(field, owner, state, event) {
+    const group = event.currentTarget;
+    if (event.relatedTarget && group.contains(event.relatedTarget)) return;
+    const view = this._viewContext();
+    const { version } = state;
+    queueMicrotask(() => {
+      if (!this.isConnected || !sameView(view, this._viewContext()) || state.version !== version
+        || this.shadowRoot.activeElement?.closest('.ew-block-link-group')?.id === group.id) return;
+      this._applyLink(field, owner, state);
+    });
+  }
+
+  _linkKey(field, owner, state, event) {
+    if (event.key !== 'Enter' || !['href', 'hash'].includes(event.target.name)) return;
+    event.preventDefault();
+    this._applyLink(field, owner, state);
+  }
+
+  _renderLinkField(field, owner, disabled) {
+    const state = this._linkState(field);
+    return html`<div class="ew-block-link-group" id="ew-block-field-${field.key}-link-group"
+      @focusout=${(event) => this._leaveLink(field, owner, state, event)}
+      @keydown=${(event) => this._linkKey(field, owner, state, event)}>
+      ${renderLinkControls({
+        id: `ew-block-field-${field.key}`,
+        value: state.value,
+        // Sidebar linked fields have no marks capability, so offer every declared variant.
+        buttons: field.buttonStyle === undefined ? undefined : this._richConfig.buttons,
+        linkTypes: this._richConfig.linkTypes,
+        linkTypesError: this._richConfig.linkTypesError,
+        disabled: disabled || field.readOnly,
+        error: state.error,
+        onChange: (property, value) => this._changeLink(field, state, property, value),
+      })}
+    </div>`;
   }
 
   _chooseImage(field, event) {
@@ -432,14 +538,7 @@ export class EwBlockProperties extends LitElement {
       : nothing;
     const radios = field.optionDisplay === 'radio';
     const owner = shared?.owner ?? field;
-    const url = field.href !== undefined ? html`
-        <label for="${id}-url">URL</label>
-        <input id="${id}-url" class="nx-input" type="url" .value=${this._session.value(field, 'href')}
-          ?readonly=${disabled || field.readOnly} ?inert=${radios && disabled}
-          @focus=${() => this._session.draft(field, 'href', this._session.value(field, 'href'))}
-          @input=${(e) => this._session.draft(field, 'href', e.target.value)}
-          @blur=${(e) => this._commitUnlessHidden(owner, () => this._commitLink(field, e.target.value))}>
-      ` : nothing;
+    const url = field.href !== undefined ? this._renderLinkField(field, owner, locked) : nothing;
     if (radios) {
       return html`
         <span id="${id}-label" class="ew-block-field-label">${field.label}</span>
@@ -571,7 +670,8 @@ export class EwBlockProperties extends LitElement {
                 <circle cx="5" cy="12" r="1"></circle><circle cx="11" cy="12" r="1"></circle>
               </svg>
               <div class="nx-form-field ew-block-list-item ${field.items[index].href !== undefined ? 'ew-block-field-group' : ''}"
-                aria-disabled=${(usesRadios(field.items[index]) ? locked || !field.items[index].target : disabled)
+                aria-disabled=${(usesRadios(field.items[index]) || field.items[index].href !== undefined
+                  ? locked || !field.items[index].target : disabled)
                   || field.items[index].readOnly}>
                 ${this._renderTextField(
                   field.items[index],
@@ -599,6 +699,7 @@ export class EwBlockProperties extends LitElement {
   }
 
   disconnectedCallback() {
+    this._dropLinkDrafts();
     super.disconnectedCallback();
     this._connection = (this._connection ?? 0) + 1;
     this._unsubscribeLiveDocument?.();
@@ -646,9 +747,7 @@ export class EwBlockProperties extends LitElement {
       this._expandedItems = new Set(block?.rows.length === 1 ? [0] : []);
       // Rich text drafts and editors are per target; they do not follow the author to another block.
       this._richTarget += 1;
-      this._session.drafts.forEach((draft, key) => {
-        if (draft.rich) this._session.drafts.delete(key);
-      });
+      this._dropLinkDrafts((draft) => draft.rich);
     } else if (previous && block) {
       const previousKeys = previous.rows.map((row) => row.key);
       const nextKeys = block.rows.map((row) => row.key);
@@ -924,6 +1023,8 @@ export class EwBlockProperties extends LitElement {
         isMultiBlock(org, site, name), loadBlockLibrary(org, site), loadBlockOptions(org, site),
       ]);
       if (loadId !== this._fieldLoadId || !this.isConnected) return;
+      // The site settings are fetched while the template is found; fields wait for them so links open with their type.
+      const linked = withSiteSettings(richConfig(richtext), siteSettingsUrl(org, site), loadSiteSettings);
       const schema = resolveFieldSchema(fields, name, variant);
       const rich = (label) => schema.get(labelKey(label))?.type === 'richtext';
       const isOptional = (label) => schema.get(labelKey(label))?.optional === true;
@@ -942,7 +1043,7 @@ export class EwBlockProperties extends LitElement {
       if (stale) return;
       const row = multi
         ? match?.item.dom.rows[1] ?? await getMultiBlockTemplateRow(org, site, name) : null;
-      const richSettings = withPreview(richConfig(richtext), loadStylesheet);
+      const richSettings = withPreview(await linked, loadStylesheet);
       if (loadId !== this._fieldLoadId || !this.isConnected) return;
       this._isMulti = multi;
       this._multiTemplateRow = row;
@@ -1216,7 +1317,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     return pending;
   }
 
-  async _commitValue(field, property, value, type) {
+  async _commitValue(field, property, value, type, owner = field) {
     if (this._disabled || !field.target || field.readOnly) return null;
     const session = this._session;
     const connection = this._connection;
@@ -1232,6 +1333,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
         || this._session !== session || session.drafts.get(key) !== draft
         || this._fieldErrorGeneration !== errorGeneration
         || OUT_OF_SYNC_ERRORS.has(this._fieldErrorCode)) return null;
+      if (property === 'linkValue' && this._isHiddenKey(owner.key)) return null;
       const edit = session.edit(field, property, value);
       if (!edit) return null;
       const current = this._fields.flatMap((entry) => [entry, ...(entry.items || [])])
@@ -1247,9 +1349,12 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
         this.requestUpdate();
         return null;
       }
-      const result = await this._apply(edit.request, {
-        type, target: edit.request.target, [property === 'href' ? 'href' : 'value']: value,
-      });
+      const link = property === 'linkValue' ? readLinkPair(value) : null;
+      const buttonStyle = link?.buttonStyle;
+      const payload = link
+        ? { href: link.href, ...(buttonStyle !== null && buttonStyle !== current.buttonStyle ? { buttonStyle } : {}) }
+        : { [property === 'href' ? 'href' : 'value']: value };
+      const result = await this._apply(edit.request, { type, target: edit.request.target, ...payload });
       if (result && this.isConnected && this._connection === connection
         && session.drafts.get(key) === draft && !session.acknowledge(edit, property, value, result.reply)) {
         this._setFieldError({ code: 'STALE_LIVE' });
@@ -1623,6 +1728,8 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     if (field.hidden) return nothing;
     const locked = this._disabled || !field.target || field.readOnly;
     const disabled = locked || this._documentBusy;
+    const queued = usesRadios(field) || field.href !== undefined
+      || field.items?.some((item) => item.href !== undefined);
     const image = field.type === 'image' ? this._renderFieldNotes(field) : null;
     const validation = image ? this._fieldValidation(field.key, image.describedBy) : null;
     let control = nothing;
@@ -1631,9 +1738,9 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     if (field.type === 'richtext') control = this._renderRichField(field);
     return html`
           <div class="nx-form-field ew-block-field ${field.type === 'list' || field.href !== undefined ? 'ew-block-field-group' : ''}"
-            data-field=${field.label} data-field-key=${keyed ? field.key : nothing} ?inert=${this._documentBusy && !usesRadios(field)}
+            data-field=${field.label} data-field-key=${keyed ? field.key : nothing} ?inert=${this._documentBusy && !queued}
             data-template-row=${field.rowStatus ? field.rowIndex : nothing}
-            aria-disabled=${(usesRadios(field) ? locked : disabled) || field.readOnly}>
+            aria-disabled=${(queued ? locked : disabled) || field.readOnly}>
             ${field.type === 'image' ? html`
               <label>${field.label}</label>
               ${field.value ? html`<img class="ew-block-field-image"
