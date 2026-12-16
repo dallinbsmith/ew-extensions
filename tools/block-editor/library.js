@@ -92,10 +92,12 @@ export function parseVariants(source, path) {
 }
 
 function fetchLibraryResource(url) {
+  // content.da.live sends no Cache-Control, so the browser would otherwise reuse a stale copy for hours after an edit.
+  const cache = 'no-cache';
   // DA content needs authentication; public AEM hosts do not allow Authorization in CORS.
   return new URL(url, window.location.href).origin === 'https://content.da.live'
-    ? dependencies.daFetch(url, { noRedirect: true })
-    : fetch(url);
+    ? dependencies.daFetch(url, { noRedirect: true, cache })
+    : fetch(url, { cache });
 }
 
 async function fetchJson(url) {

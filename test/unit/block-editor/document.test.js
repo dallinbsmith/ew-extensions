@@ -706,8 +706,8 @@ describe('block editor live HTML replacement adapter', () => {
       expect(variant.dom.rows[0].textContent).to.equal('cards (compact)');
       expect(variant.dom.rows[1].textContent).to.equal('Template');
       expect(calls.filter(([action]) => action === 'fetch')).to.deep.equal([
-        ['fetch', 'https://main--site--org.aem.live/library.json', undefined],
-        ['fetch', 'https://main--site--org.aem.live/library/cards.plain.html', undefined],
+        ['fetch', 'https://main--site--org.aem.live/library.json', { cache: 'no-cache' }],
+        ['fetch', 'https://main--site--org.aem.live/library/cards.plain.html', { cache: 'no-cache' }],
       ]);
     } finally {
       window.fetch = originalFetch;

@@ -36,7 +36,7 @@ describe('block editor library authentication', () => {
       const requests = [];
       window.fetch = async (url, options) => {
         const authorization = new Headers(options?.headers).get('Authorization');
-        requests.push({ url, authorization });
+        requests.push({ url, authorization, cache: options?.cache });
         const authenticated = url === indexUrl ? index.authenticated : template.authenticated;
         if (authenticated && authorization !== 'Bearer test-token') return new Response('', { status: 401 });
         if (!authenticated && authorization) throw new Error('Public libraries must not receive Authorization.');
@@ -57,12 +57,12 @@ describe('block editor library authentication', () => {
       expect(loaded.blocks).to.have.length(1);
       expect(loaded.warnings).to.deep.equal([]);
       expect(requests).to.deep.equal([
-        { url: indexUrl, authorization: index.authenticated ? 'Bearer test-token' : null },
-        { url: templateUrl, authorization: template.authenticated ? 'Bearer test-token' : null },
+        { url: indexUrl, authorization: index.authenticated ? 'Bearer test-token' : null, cache: 'no-cache' },
+        { url: templateUrl, authorization: template.authenticated ? 'Bearer test-token' : null, cache: 'no-cache' },
       ]);
       expect(sdkCalls).to.deep.equal([
-        ...(index.authenticated ? [{ url: indexUrl, options: { noRedirect: true } }] : []),
-        ...(template.authenticated ? [{ url: templateUrl, options: { noRedirect: true } }] : []),
+        ...(index.authenticated ? [{ url: indexUrl, options: { noRedirect: true, cache: 'no-cache' } }] : []),
+        ...(template.authenticated ? [{ url: templateUrl, options: { noRedirect: true, cache: 'no-cache' } }] : []),
       ]);
     });
   });
@@ -165,7 +165,7 @@ describe('block editor library fields sheet', () => {
       resetBlockLibraryCache();
       const [first, second] = await Promise.all([load(href), load(href)]);
       expect([first === second, read(first)]).to.deep.equal([true, body]);
-      expect(calls).to.deep.equal([[href, { noRedirect: true }], [href, { noRedirect: true }]]);
+      expect(calls).to.deep.equal([[href, { noRedirect: true, cache: 'no-cache' }], [href, { noRedirect: true, cache: 'no-cache' }]]);
     });
   });
 
