@@ -24,6 +24,8 @@ const toHtml = (value, attribute = false) => {
 const renderDom = (value) => new DOMParser().parseFromString(toHtml(value), 'text/html');
 // Direct render calls skip Lit's lifecycle, so run willUpdate as Lit would.
 const renderNow = (element) => { element.willUpdate(); return element.render(); };
+const ALT_MISSING = 'Add alt text or mark the image decorative.';
+const ALT_CHECK = 'Check alt text for the new image';
 
 describe('block editor sidebar workflow', () => {
   let Component;
@@ -1460,8 +1462,38 @@ describe('block editor sidebar workflow', () => {
         { field: 'Title', severity: 'warning', message: 'Use 3 characters or fewer.' },
       ]);
       const [alt] = element._fields;
-      element._draftValue(alt, 'A cup', true);
+      element._draftAlt(alt, 'A cup');
       expect(element.validation.issues.map(({ field }) => field)).to.deep.equal(['Title']);
+      element._session.draft(alt, 'imageAltState', JSON.stringify([alt.value, '']));
+      expect(element.validation.issues.map(({ field }) => field), 'Decorative answers a required alt').to.deep.equal(['Title']);
+    });
+
+    it('edits a model alt field with Alt text and Decorative, and leaves alt off the model image field', async () => {
+      response = () => Response.json([{
+        ...model[0],
+        fields: [
+          { component: 'reference', name: 'image', label: 'Image', ew: { selector: 'img[src]' } },
+          { component: 'text', name: 'alt', label: 'Alt', ew: { selector: 'img[alt]' } },
+        ],
+      }]);
+      await selectHero();
+      const [image, alt] = element._fields;
+      expect(renderDom(element._renderField(image)).querySelector('[id$="-decorative"]')).to.equal(null);
+      const dom = renderDom(element._renderField(alt));
+      const group = dom.querySelector('[role="group"]');
+      expect(dom.getElementById(group.getAttribute('aria-labelledby')).textContent).to.equal('Alt');
+      expect([...group.querySelectorAll('input')].map((input) => input.getAttribute('type'))).to.deep.equal(['text', 'checkbox']);
+      expect(element.validation.issues).to.deep.equal([
+        { field: 'Alt', severity: 'warning', message: 'Add alt text or mark the image decorative.' },
+      ]);
+      const sent = [];
+      const apply = element._apply;
+      element._apply = async (request, change) => { sent.push(change); return null; };
+      try {
+        await element._commitAlt(alt, 'A cup');
+        await element._toggleDecorative(alt, false, { currentTarget: {} });
+      } finally { element._apply = apply; }
+      expect(sent.map(({ type, value }) => [type, value])).to.deep.equal([['setImageAlt', 'A cup'], ['setImageAlt', '']]);
     });
 
     it('offers Add for a missing optional field and sends its plan against the selected block', async () => {
@@ -2571,11 +2603,14 @@ describe('block editor sidebar workflow', () => {
         show([
           { label: 'Links', type: 'list', items: [{ value: 'ok' }, { value: 'long' }, { value: 'long', readOnly: true }] },
           { label: 'Empty', type: 'list', items: [] },
-          { label: 'Image', type: 'image', value: '' },
+          { label: 'Image', type: 'image', value: '', imageAltState: JSON.stringify(['', null]) },
           { label: 'Locked', value: '', readOnly: true },
         ], [entry('Links', { max: '3' }), ...['Empty', 'Image', 'Locked'].map((label) => entry(label, { required: true }))]);
         const required = { severity: 'error', message: 'Required' };
-        expect(element.validation.issues).to.deep.equal([
+        const altAdvice = ({ message }) => message === ALT_MISSING;
+        expect(element.validation.issues.filter(altAdvice), 'a sourceless image also gets the alt advisory')
+          .to.deep.equal([{ field: 'Image', severity: 'warning', message: ALT_MISSING }]);
+        expect(element.validation.issues.filter((issue) => !altAdvice(issue))).to.deep.equal([
           {
             field: 'Links', listItemIndex: 1, severity: 'error', message: 'Use 3 characters or fewer.',
           },
@@ -3321,6 +3356,1088 @@ describe('block editor sidebar workflow', () => {
           await settleWith(Promise.all([first, queued]), () => writes[0].resolve(reply(writes[0], sent)));
           expect(richWrites()).to.equal(1);
         });
+      });
+    });
+  });
+
+  describe('image alt text (A-09)', () => {
+    const IMAGE = (n) => `https://content.da.live/org/site/.page/img-${n}.png`;
+    const UPLOADED = (n) => `https://content.da.live/org/site/.page/uploaded-${n}.png`;
+    const STORED = (n) => `https://content.da.live/org/site/.page/stored-${n}.png`;
+    let host;
+    let original;
+    let loadedRows;
+    let mountSignal;
+
+    const rowTarget = (rowIndex) => ({ ...blockTarget, rowIndex, cellIndex: 0, fieldIndex: 0 });
+    const describeRow = (spec, rowIndex) => {
+      const target = rowTarget(rowIndex);
+      if (spec.type === 'text') return { ...field, value: spec.value, target };
+      const src = spec.src ?? '';
+      const alt = spec.alt === undefined ? null : spec.alt;
+      return {
+        type: 'image', tagName: 'P', value: src, alt: alt ?? '', imageAltState: JSON.stringify([src, alt]),
+        readOnly: !!spec.readOnly, target,
+      };
+    };
+    const altDoc = (rows, revision = 1, extra = {}) => ({
+      documentId: 'doc', revision, html: '<main>Preview</main>', editable: true, selectedBlock: blockTarget,
+      blocks: [{
+        target: blockTarget, name: 'Cards', variant: '',
+        rows: rows.map((spec, rowIndex) => ({ cells: [{ fields: [describeRow(spec, rowIndex)] }] })),
+      }],
+      ...extra,
+    });
+    const define = (rows = loadedRows) => {
+      element._fieldDefinitions = rows.map((spec, rowIndex) => ({
+        key: `row-${rowIndex}`,
+        label: spec.label ?? `${spec.type === 'text' ? 'Text' : 'Image'} ${rowIndex + 1}`,
+        rowIndex, cellIndex: 0, fieldIndex: 0, type: spec.type ?? 'image',
+        rowCount: rows.length, cellCount: 1, fieldCount: 1,
+      }));
+    };
+    const deliver = (doc) => sdk.callback(structuredClone(doc));
+    const load = (rows, { revision = 1, schema = [], ...extra } = {}) => {
+      loadedRows = rows;
+      host.doc = altDoc(rows, revision, extra);
+      deliver(host.doc);
+      define(rows);
+      element._fieldSchema = new Map(schema);
+    };
+    const schemaEntry = (label, overrides) => [label.toLowerCase(), {
+      label, type: '', help: '', placeholder: '', default: '', options: '', token: '', ...overrides,
+    }];
+    const imageIn = (doc, rowIndex) => doc.blocks[0].rows[rowIndex].cells[0].fields[0];
+    const setAltIn = (doc, rowIndex, alt) => {
+      const image = imageIn(doc, rowIndex);
+      image.alt = alt ?? '';
+      image.imageAltState = JSON.stringify([image.value, alt]);
+    };
+    const collaborate = (mutate) => {
+      const next = structuredClone(host.doc);
+      next.revision += 1;
+      mutate(next);
+      host.doc = next;
+      deliver(next);
+    };
+    const fieldAt = (rowIndex) => element._fields.find((entry) => entry.rowIndex === rowIndex);
+    const writes = (type = 'setImageAlt') => host.requests.flatMap(({ changes }) => changes)
+      .filter((change) => change.type === type);
+    const issuesFor = (label) => element.validation.issues
+      .filter((issue) => issue.field === label).map(({ message }) => message);
+    const settle = async () => {
+      for (let i = 0; i < 4; i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await element._fieldWriteQueue;
+        // eslint-disable-next-line no-await-in-loop
+        await element._documentOperation;
+        // eslint-disable-next-line no-await-in-loop
+        await flush();
+      }
+    };
+    const gate = () => {
+      let release;
+      const promise = new Promise((resolve) => { release = resolve; });
+      return { promise, release };
+    };
+
+    // Renders the stub's { strings, values } into the shadow root with Lit-like bindings: `@event` listeners
+    // called on the element, `?bool` attributes, `.value`/`.checked` properties, and `nothing` removing
+    // an attribute.
+    const mount = () => {
+      mountSignal?.abort();
+      mountSignal = new AbortController();
+      const handlers = [];
+      const bind = (value, attribute = false) => {
+        if (attribute && value === nothing) return '"__nothing__"';
+        if (attribute && typeof value === 'function') {
+          handlers.push(value);
+          return `"h${handlers.length - 1}"`;
+        }
+        if (attribute && Array.isArray(value)) return '""';
+        if (Array.isArray(value)) return value.map((entry) => bind(entry)).join('');
+        if (value?.strings) {
+          return value.strings.map((text, index) => text + bind(value.values[index], text.endsWith('='))).join('');
+        }
+        const text = value === undefined || value === null || typeof value === 'function' ? '' : escapeHtml(value);
+        return attribute ? `"${text}"` : text;
+      };
+      const doc = new DOMParser().parseFromString(bind(renderNow(element)), 'text/html');
+      element.shadowRoot.replaceChildren(...document.importNode(doc.body, true).childNodes);
+      const { signal } = mountSignal;
+      element.shadowRoot.querySelectorAll('*').forEach((node) => {
+        [...node.attributes].forEach(({ name, value }) => {
+          if (value === '__nothing__') {
+            node.removeAttribute(name);
+            return;
+          }
+          const property = name.slice(1);
+          if (name.startsWith('@')) {
+            node.removeAttribute(name);
+            const handler = handlers[Number(value.slice(1))];
+            node.addEventListener(property, (event) => handler.call(element, event), { signal });
+          } else if (name.startsWith('?')) {
+            node.removeAttribute(name);
+            if (!['', 'false', 'undefined', 'null', '0'].includes(value)) node.setAttribute(property, '');
+          } else if (name.startsWith('.')) {
+            node.removeAttribute(name);
+            if (property === 'checked') node.checked = value === 'true';
+            if (property === 'value') node.value = value;
+          }
+        });
+      });
+    };
+    const control = (rowIndex, suffix) => {
+      const node = element.shadowRoot.getElementById(`ew-block-field-${fieldAt(rowIndex).key}-${suffix}`);
+      expect(node, `#…-${suffix} control renders for row ${rowIndex}`).to.not.equal(null);
+      return node;
+    };
+    const altInput = (rowIndex = 0) => control(rowIndex, 'alt');
+    const decorative = (rowIndex = 0) => control(rowIndex, 'decorative');
+    const describedText = (node) => (node?.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean)
+      .map((id) => element.shadowRoot.getElementById(id)?.textContent.replace(/\s+/g, ' ').trim() ?? `missing #${id}`)
+      .join(' | ');
+    const altNotes = (rowIndex = 0) => describedText(altInput(rowIndex).disabled
+      ? decorative(rowIndex) : altInput(rowIndex));
+    const type = (input, text) => {
+      input.dispatchEvent(new FocusEvent('focus'));
+      input.value = text;
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true }));
+    };
+    const blur = (input) => input.dispatchEvent(new FocusEvent('blur'));
+    const enter = (input) => ['keydown', 'keyup'].forEach((name) => input.dispatchEvent(new KeyboardEvent(name, {
+      key: 'Enter', code: 'Enter', bubbles: true, composed: true, cancelable: true,
+    })));
+    const pickerEvent = { currentTarget: { closest: () => ({ querySelector: () => ({ value: '', click() {} }) }) } };
+    const startReplace = (rowIndex = 0) => {
+      element._chooseImage(fieldAt(rowIndex), pickerEvent);
+      return element._uploadImage({
+        target: { files: [new File(['image'], 'image.png', { type: 'image/png' })], value: '' },
+      });
+    };
+    const replace = async (rowIndex = 0) => {
+      await startReplace(rowIndex);
+      await settle();
+    };
+
+    beforeEach(() => {
+      element._imagePreviews?.dispose?.();
+      element._imagePreviews = null;
+      original = { applyChanges: sdk.actions.applyChanges, uploadImage: sdk.actions.uploadImage };
+      host = {
+        doc: null,
+        requests: [],
+        uploads: 0,
+        gate: null,
+        fail: null,
+        reply: true,
+        uploadGate: null,
+        uploadFail: null,
+        storeAlt: (value) => value,
+        storeSrc: (src) => src.replace('/uploaded-', '/stored-'),
+        afterWrite: null,
+      };
+      sdk.actions.applyChanges = async (request) => {
+        host.requests.push(structuredClone(request));
+        if (host.gate) await host.gate;
+        if (host.fail) throw Object.assign(new Error('Write refused'), { code: host.fail });
+        if (request.documentId !== host.doc.documentId || request.revision !== host.doc.revision) {
+          throw Object.assign(new Error('The document changed'), { code: 'STALE_LIVE' });
+        }
+        const next = structuredClone(host.doc);
+        next.revision += 1;
+        request.changes.forEach((change) => {
+          const { rowIndex, cellIndex, fieldIndex } = change.target;
+          const current = next.blocks.find((entry) => entry.target.index === change.target.index)
+            .rows[rowIndex].cells[cellIndex].fields[fieldIndex];
+          if (change.type === 'setImageAlt') {
+            const stored = host.storeAlt(change.value);
+            current.alt = stored ?? '';
+            current.imageAltState = JSON.stringify([current.value, stored]);
+          } else if (change.type === 'setImage') {
+            const src = host.storeSrc(change.src);
+            const [, alt] = JSON.parse(current.imageAltState);
+            current.value = src;
+            current.imageAltState = JSON.stringify([src, alt]);
+          } else if (change.type === 'setText') {
+            current.value = change.value;
+          } else {
+            throw Object.assign(new Error(`Unsupported change: ${change.type}`), { code: 'INVALID_CHANGE' });
+          }
+        });
+        host.doc = next;
+        deliver(next);
+        // The exact reply is fixed now; anything published by afterWrite is a later live snapshot.
+        const reply = structuredClone(next);
+        const afterWrite = host.afterWrite;
+        host.afterWrite = null;
+        afterWrite?.(reply);
+        return host.reply
+          ? { ...structuredClone(reply), reply }
+          : { documentId: reply.documentId, revision: reply.revision };
+      };
+      sdk.actions.uploadImage = async () => {
+        host.uploads += 1;
+        const n = host.uploads;
+        if (host.uploadGate) await host.uploadGate;
+        if (host.uploadFail) throw Object.assign(new Error('Upload denied'), { code: host.uploadFail });
+        return { src: UPLOADED(n) };
+      };
+    });
+    afterEach(() => {
+      mountSignal?.abort();
+      mountSignal = null;
+      sdk.actions.applyChanges = original.applyChanges;
+      sdk.actions.uploadImage = original.uploadImage;
+    });
+
+    describe('controls (AC1, AC2, AC5)', () => {
+      it('harness: mounted controls run their bound handlers against the element', async () => {
+        load([{ type: 'text', value: 'Hello' }, { src: IMAGE(2), alt: 'Kept' }]);
+        mount();
+        const input = element.shadowRoot.getElementById(`ew-block-field-${fieldAt(0).key}`);
+        expect(input.value).to.equal('Hello');
+        type(input, 'Bound');
+        blur(input);
+        await settle();
+        expect(writes('setText')).to.deep.equal([{ type: 'setText', target: rowTarget(0), value: 'Bound' }]);
+        mount();
+        expect(element.shadowRoot.getElementById(`ew-block-field-${fieldAt(0).key}`).value).to.equal('Bound');
+      });
+
+      it('renders a labelled Alt text input and Decorative checkbox prefilled from the stored attribute', () => {
+        load([
+          { src: IMAGE(1), alt: 'A "cat" <b>& co' },
+          { src: IMAGE(2) },
+          { src: IMAGE(3), alt: '' },
+          { src: IMAGE(4), alt: '  ' },
+        ], { schema: [schemaEntry('Image 1', { placeholder: 'Schema placeholder' })] });
+        mount();
+        [0, 1, 2, 3].forEach((rowIndex) => {
+          const input = altInput(rowIndex);
+          const box = decorative(rowIndex);
+          expect(input?.localName, `alt input for row ${rowIndex}`).to.equal('input');
+          expect(input.type).to.equal('text');
+          expect([...input.labels].map((label) => label.textContent.trim())).to.deep.equal(['Alt text']);
+          expect(input.placeholder).to.equal('');
+          expect(input.closest('[data-field]').dataset.field).to.equal(`Image ${rowIndex + 1}`);
+          expect(box?.localName, `checkbox for row ${rowIndex}`).to.equal('input');
+          expect(box.type).to.equal('checkbox');
+          expect([...box.labels].map((label) => label.textContent.trim())).to.deep.equal(['Decorative']);
+          expect(box.closest('.ew-block-choice'), 'checkbox uses the choice treatment').to.not.equal(null);
+          expect(box.closest('[data-field]')).to.equal(input.closest('[data-field]'));
+        });
+        expect([0, 1, 2, 3].map((rowIndex) => altInput(rowIndex).value))
+          .to.deep.equal(['A "cat" <b>& co', '', '', '  ']);
+        expect([0, 1, 2, 3].map((rowIndex) => decorative(rowIndex).checked)).to.deep.equal([false, false, true, false]);
+        expect([0, 1, 2, 3].map((rowIndex) => altInput(rowIndex).disabled)).to.deep.equal([false, false, true, false]);
+        expect([0, 1, 2, 3].map((rowIndex) => decorative(rowIndex).disabled))
+          .to.deep.equal([false, false, false, false]);
+      });
+
+      it('renders no alt controls for read-only images or images that do not match the block structure', () => {
+        load([{ src: IMAGE(1), alt: 'Locked', readOnly: true }, { type: 'text', value: 'Not an image' }]);
+        element._fieldDefinitions[1] = { ...element._fieldDefinitions[1], type: 'image' };
+        mount();
+        const replaceButtons = [...element.shadowRoot.querySelectorAll('button')]
+          .filter((button) => button.textContent.trim() === 'Replace image');
+        expect(replaceButtons, 'both image fields render').to.have.length(2);
+        expect(fieldAt(1).error).to.not.equal('');
+        expect(element.shadowRoot.querySelectorAll('input[type="checkbox"]')).to.have.length(0);
+        expect([...element.shadowRoot.querySelectorAll('[id$="-alt"]')]).to.have.length(0);
+        expect(issuesFor('Image 1')).to.deep.equal([]);
+      });
+
+      it('keeps the controls but disables them while the whole document is read-only', async () => {
+        load([{ src: IMAGE(1) }], { editable: false });
+        mount();
+        const input = altInput();
+        expect(input, 'alt input still renders').to.not.equal(null);
+        expect(input.disabled || input.readOnly).to.equal(true);
+        expect(decorative().disabled).to.equal(true);
+        type(input, 'Not allowed');
+        blur(input);
+        await settle();
+        expect(host.requests).to.deep.equal([]);
+      });
+    });
+
+    describe('writes (AC1, AC2)', () => {
+      it('writes literal text with quotes and markup characters on blur as one guarded setImageAlt', async () => {
+        const text = 'A "quoted" <b>bold</b> & more';
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        mount();
+        type(altInput(), text);
+        expect(host.requests, 'typing does not write').to.deep.equal([]);
+        blur(altInput());
+        await settle();
+        expect(host.requests).to.deep.equal([{
+          documentId: 'doc', revision: 1, target: rowTarget(0),
+          changes: [{ type: 'setImageAlt', target: rowTarget(0), value: text }],
+        }]);
+        mount();
+        expect(altInput().value).to.equal(text);
+        expect(element._fieldError).to.equal('');
+      });
+
+      it('removes the attribute when edited text is cleared or whitespace only', async () => {
+        load([{ src: IMAGE(1), alt: 'First' }, { src: IMAGE(2), alt: 'Second' }]);
+        mount();
+        type(altInput(0), '');
+        blur(altInput(0));
+        type(altInput(1), '   ');
+        blur(altInput(1));
+        await settle();
+        expect(writes()).to.deep.equal([
+          { type: 'setImageAlt', target: rowTarget(0), value: null },
+          { type: 'setImageAlt', target: rowTarget(1), value: null },
+        ]);
+        mount();
+        expect([altInput(0).value, altInput(1).value]).to.deep.equal(['', '']);
+        expect([decorative(0).checked, decorative(1).checked]).to.deep.equal([false, false]);
+        expect([issuesFor('Image 1'), issuesFor('Image 2')]).to.deep.equal([[ALT_MISSING], [ALT_MISSING]]);
+      });
+
+      it('commits changed text on Enter', async () => {
+        load([{ src: IMAGE(1) }]);
+        mount();
+        type(altInput(), 'Entered');
+        enter(altInput());
+        await settle();
+        expect(writes()).to.deep.equal([{ type: 'setImageAlt', target: rowTarget(0), value: 'Entered' }]);
+      });
+
+      it('checks Decorative to write an empty alt and disable the text, and unchecks it to remove the attribute', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        mount();
+        decorative().click();
+        await settle();
+        mount();
+        expect([decorative().checked, altInput().disabled]).to.deep.equal([true, true]);
+        decorative().click();
+        await settle();
+        mount();
+        expect(writes().map(({ value }) => value)).to.deep.equal(['', null]);
+        expect(host.requests.map(({ revision }) => revision)).to.deep.equal([1, 2]);
+        expect([decorative().checked, altInput().disabled, altInput().value]).to.deep.equal([false, false, '']);
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_MISSING]);
+      });
+
+      it('does not write when focus leaves unchanged or restored text', async () => {
+        load([{ src: IMAGE(1), alt: 'Same' }]);
+        mount();
+        altInput().dispatchEvent(new FocusEvent('focus'));
+        blur(altInput());
+        type(altInput(), 'Changed');
+        type(altInput(), 'Same');
+        blur(altInput());
+        await settle();
+        expect(host.requests).to.deep.equal([]);
+        expect(element._fieldError).to.equal('');
+      });
+
+      it('does not save a blur caused by hiding the field, and saves the kept draft once it shows again', async () => {
+        load([{ type: 'text', value: 'custom' }, { src: IMAGE(2), alt: 'Stored' }], {
+          schema: [schemaEntry('Image 2', { 'show-when': 'Text 1 = custom' })],
+        });
+        mount();
+        expect(altInput(1), 'the image shows while the rule matches').to.not.equal(null);
+        type(altInput(1), 'Hidden draft');
+        const hiddenInput = altInput(1);
+        element._draftText(fieldAt(0), 'other', false);
+        blur(hiddenInput);
+        await settle();
+        expect(host.requests).to.deep.equal([]);
+        element._draftText(fieldAt(0), 'custom', false);
+        mount();
+        expect(altInput(1).value).to.equal('Hidden draft');
+        blur(altInput(1));
+        await settle();
+        expect(writes()).to.deep.equal([{ type: 'setImageAlt', target: rowTarget(1), value: 'Hidden draft' }]);
+      });
+    });
+
+    describe('sequencing and acknowledgement (AC1, AC2)', () => {
+      it('writes text and then Decorative across the first acknowledgement', async () => {
+        load([{ src: IMAGE(1) }]);
+        mount();
+        type(altInput(), 'Draft');
+        blur(altInput());
+        await settle();
+        mount();
+        decorative().click();
+        await settle();
+        expect(writes().map(({ value }) => value)).to.deep.equal(['Draft', '']);
+        expect(host.requests.map(({ revision }) => revision)).to.deep.equal([1, 2]);
+        expect(element._fieldError).to.equal('');
+        mount();
+        expect(decorative().checked).to.equal(true);
+      });
+
+      it('resets the browser-checked box to its rendered state and writes only the toggle when both queue first', async () => {
+        load([{ src: IMAGE(1) }]);
+        mount();
+        const busy = gate();
+        element._documentOperation = busy.promise.then(() => { element._documentOperation = null; });
+        type(altInput(), 'Superseded');
+        blur(altInput());
+        const box = decorative();
+        box.click();
+        expect(box.checked, 'the handler restores the rendered state before queuing').to.equal(false);
+        busy.release();
+        await settle();
+        expect(writes()).to.deep.equal([{ type: 'setImageAlt', target: rowTarget(0), value: '' }]);
+        mount();
+        expect(decorative().checked).to.equal(true);
+      });
+
+      it('finishes an in-flight text write before a later toggle, which is the final intent', async () => {
+        load([{ src: IMAGE(1) }]);
+        mount();
+        const hold = gate();
+        host.gate = hold.promise;
+        type(altInput(), 'In flight');
+        blur(altInput());
+        await flush();
+        expect(host.requests, 'the text write has started').to.have.length(1);
+        decorative().click();
+        host.gate = null;
+        hold.release();
+        await settle();
+        expect(writes().map(({ value }) => value)).to.deep.equal(['In flight', '']);
+        expect(host.requests.map(({ revision }) => revision)).to.deep.equal([1, 2]);
+        expect(JSON.parse(imageIn(host.doc, 0).imageAltState)).to.deep.equal([IMAGE(1), '']);
+      });
+
+      it('does not write typed text over a collaborator who marked the image decorative', async () => {
+        load([{ src: IMAGE(1) }]);
+        mount();
+        type(altInput(), 'Typed');
+        collaborate((next) => setAltIn(next, 0, ''));
+        blur(altInput());
+        await settle();
+        expect(host.requests).to.deep.equal([]);
+        expect(element._fieldErrorCode).to.equal('STALE_LIVE');
+      });
+
+      it('does not mark decorative over text a collaborator added after the box was rendered', async () => {
+        load([{ src: IMAGE(1) }]);
+        mount();
+        const box = decorative();
+        box.dispatchEvent(new FocusEvent('focus'));
+        collaborate((next) => setAltIn(next, 0, 'Collaborator text'));
+        box.click();
+        await settle();
+        expect(host.requests).to.deep.equal([]);
+        expect(element._fieldErrorCode).to.equal('STALE_LIVE');
+      });
+
+      it('shows the stored state and an error when the host strips an empty alt, without retrying', async () => {
+        load([{ src: IMAGE(1) }]);
+        host.storeAlt = (value) => (value === '' ? null : value);
+        mount();
+        const box = decorative();
+        box.click();
+        await settle();
+        expect(writes()).to.deep.equal([{ type: 'setImageAlt', target: rowTarget(0), value: '' }]);
+        expect(box.checked, 'the clicked box is not left checked').to.equal(false);
+        expect(element._fieldError).to.not.equal('');
+        mount();
+        expect([decorative().checked, altInput().disabled]).to.deep.equal([false, false]);
+        expect([...element.shadowRoot.querySelectorAll('[role="alert"]')]
+          .some((alert) => alert.textContent.includes(element._fieldError))).to.equal(true);
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_MISSING]);
+        await settle();
+        expect(host.requests).to.have.length(1);
+      });
+
+      it('settles to a normalized stored text from the reply', async () => {
+        load([{ src: IMAGE(1) }]);
+        host.storeAlt = (value) => value?.replace(/\s+/g, ' ');
+        mount();
+        type(altInput(), 'Two  spaces');
+        blur(altInput());
+        await settle();
+        mount();
+        expect(altInput().value).to.equal('Two spaces');
+        expect(element._fieldError).to.equal('');
+        expect(element._session.drafts.size).to.equal(0);
+      });
+
+      it('takes the error path without retrying when the host returns no reply', async () => {
+        load([{ src: IMAGE(1) }]);
+        host.reply = false;
+        mount();
+        type(altInput(), 'No reply');
+        blur(altInput());
+        await settle();
+        await settle();
+        expect(writes()).to.have.length(1);
+        expect(element._fieldError).to.not.equal('');
+      });
+    });
+
+    describe('advisory validation (AC3)', () => {
+      it('warns for absent and whitespace-only alt, including a sourceless image, but not decorative or text', () => {
+        load([
+          { src: IMAGE(1) },
+          { src: IMAGE(2), alt: '   ' },
+          { src: IMAGE(3), alt: '' },
+          { src: IMAGE(4), alt: 'Described' },
+          { src: '' },
+        ]);
+        expect(element.validation.issues).to.deep.equal([1, 2, 5].map((n) => ({
+          field: `Image ${n}`, severity: 'warning', message: ALT_MISSING,
+        })));
+        expect(element.validation.valid).to.equal(true);
+        mount();
+        expect(altNotes(0)).to.include(ALT_MISSING);
+        expect(altNotes(1)).to.include(ALT_MISSING);
+        expect(altNotes(2)).to.not.include(ALT_MISSING);
+        expect(altNotes(3)).to.not.include(ALT_MISSING);
+        expect(altNotes(4)).to.include(ALT_MISSING);
+        [0, 1, 2, 3, 4].forEach((rowIndex) => {
+          expect(altInput(rowIndex).getAttribute('aria-invalid'), `row ${rowIndex}`).to.not.equal('true');
+          expect(decorative(rowIndex).getAttribute('aria-invalid'), `row ${rowIndex}`).to.not.equal('true');
+        });
+        const status = element.shadowRoot.querySelector('.ew-block-validation-status');
+        expect(status.textContent.trim()).to.equal('0 errors, 3 warnings');
+      });
+
+      it('keeps a required-source error on Replace image and the alt advisory on the alt input', () => {
+        load([{ src: '' }], { schema: [schemaEntry('Image 1', { required: true })] });
+        expect(element.validation.issues).to.deep.equal([
+          { field: 'Image 1', severity: 'error', message: 'Required' },
+          { field: 'Image 1', severity: 'warning', message: ALT_MISSING },
+        ]);
+        expect(element.validation.valid).to.equal(false);
+        mount();
+        const button = element.shadowRoot.getElementById(`ew-block-field-${fieldAt(0).key}`);
+        expect(button.textContent.trim()).to.equal('Replace image');
+        expect(describedText(button)).to.include('Required');
+        expect(describedText(button)).to.not.include(ALT_MISSING);
+        expect(describedText(altInput())).to.include(ALT_MISSING);
+        expect(describedText(altInput())).to.not.include('Required');
+        expect(button.getAttribute('aria-invalid')).to.equal('true');
+        expect(altInput().getAttribute('aria-invalid')).to.not.equal('true');
+      });
+
+      it('revalidates the draft while typing and keeps the status available as warnings clear', () => {
+        load([{ src: IMAGE(1) }]);
+        mount();
+        let updates = 0;
+        element.requestUpdate = () => { updates += 1; };
+        type(altInput(), 'Typed');
+        expect(updates, 'typing requests a render').to.be.greaterThan(0);
+        expect(issuesFor('Image 1')).to.deep.equal([]);
+        mount();
+        expect(element.shadowRoot.querySelector('.ew-block-validation-status')?.textContent.trim())
+          .to.equal('0 errors, 0 warnings');
+        type(altInput(), '  ');
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_MISSING]);
+        expect(host.requests).to.deep.equal([]);
+      });
+
+      it('moves focus from the summary to the alt input', async () => {
+        load([{ src: IMAGE(1) }]);
+        mount();
+        const issue = element._readValidation().issues.find(({ message }) => message === ALT_MISSING);
+        expect(issue, 'the advisory is listed').to.not.equal(undefined);
+        Object.defineProperty(element, 'updateComplete', { configurable: true, get: () => Promise.resolve().then(mount) });
+        await element._focusValidationIssue(issue);
+        expect(element.shadowRoot.activeElement?.id).to.equal(`ew-block-field-${fieldAt(0).key}-alt`);
+      });
+
+      it('moves focus from the summary to the checkbox when a replaced image is decorative', async () => {
+        load([{ src: IMAGE(1), alt: '' }]);
+        await replace();
+        mount();
+        expect(altNotes()).to.include(ALT_CHECK);
+        const issue = element._readValidation().issues.find(({ message }) => message === ALT_CHECK);
+        expect(issue, 'the reminder is listed').to.not.equal(undefined);
+        Object.defineProperty(element, 'updateComplete', { configurable: true, get: () => Promise.resolve().then(mount) });
+        await element._focusValidationIssue(issue);
+        expect(element.shadowRoot.activeElement?.id).to.equal(`ew-block-field-${fieldAt(0).key}-decorative`);
+      });
+
+      it('reports the repeating item of an alt advisory', () => {
+        load([{ src: IMAGE(1) }, { src: IMAGE(2), alt: 'Ok' }, { src: IMAGE(3) }]);
+        element._isMulti = true;
+        element._fieldDefinitions = [{
+          key: 'image', label: 'Image', rowIndex: 0, cellIndex: 0, fieldIndex: 0, type: 'image',
+          rowCount: 1, cellCount: 1, fieldCount: 1, multi: true,
+        }];
+        expect(element.validation.issues).to.deep.equal([0, 2].map((itemIndex) => ({
+          field: 'Image', itemIndex, severity: 'warning', message: ALT_MISSING,
+        })));
+      });
+    });
+
+    describe('replacement reminder (AC4)', () => {
+      it('keeps the old alt and reminds on the image with the stored source, not the uploaded URL', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }, { src: UPLOADED(1), alt: 'Other' }]);
+        await replace(0);
+        expect(host.requests.map(({ changes }) => changes)).to.deep.equal([[{
+          type: 'setImage', target: rowTarget(0), src: UPLOADED(1),
+        }]]);
+        expect(fieldAt(0).value).to.equal(STORED(1));
+        mount();
+        expect(altInput(0).value).to.equal('Old alt');
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+        expect(issuesFor('Image 2'), 'an image at the uploaded URL is not the replaced image').to.deep.equal([]);
+        expect(altNotes(0)).to.include(ALT_CHECK);
+        expect(element.validation.valid).to.equal(true);
+      });
+
+      it('shows both advisories on a replaced image that has no alt', async () => {
+        load([{ src: IMAGE(1) }]);
+        await replace();
+        expect(issuesFor('Image 1')).to.have.members([ALT_MISSING, ALT_CHECK]);
+      });
+
+      it('keeps the reminder when the author selects another block and returns', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        deliver({ ...host.doc, selectedBlock: null });
+        expect(element.validation.issues).to.deep.equal([]);
+        deliver(host.doc);
+        define();
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+      });
+
+      it('follows the replaced image through a row move', async () => {
+        load([{ src: IMAGE(1), alt: 'Moves' }, { src: IMAGE(2), alt: 'Stays' }]);
+        await replace(0);
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+        collaborate((next) => next.blocks[0].rows.reverse().forEach((row, rowIndex) => {
+          row.cells[0].fields[0].target = rowTarget(rowIndex);
+        }));
+        expect(fieldAt(1).value).to.equal(STORED(1));
+        expect(issuesFor('Image 1')).to.deep.equal([]);
+        expect(issuesFor('Image 2')).to.deep.equal([ALT_CHECK]);
+      });
+
+      it('keeps separate reminders for two replaced images and clears only the reviewed one', async () => {
+        load([{ src: IMAGE(1), alt: 'A' }, { src: IMAGE(2), alt: 'B' }]);
+        await replace(0);
+        await replace(1);
+        expect([issuesFor('Image 1'), issuesFor('Image 2')]).to.deep.equal([[ALT_CHECK], [ALT_CHECK]]);
+        mount();
+        type(altInput(1), 'Reviewed B');
+        blur(altInput(1));
+        await settle();
+        expect(writes()).to.deep.equal([{ type: 'setImageAlt', target: rowTarget(1), value: 'Reviewed B' }]);
+        expect([issuesFor('Image 1'), issuesFor('Image 2')]).to.deep.equal([[ALT_CHECK], []]);
+      });
+
+      it('is not dismissed by typing, a passive blur or an unrelated field write', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }, { type: 'text', value: 'Hello' }]);
+        await replace(0);
+        mount();
+        type(altInput(), 'Typing');
+        expect(issuesFor('Image 1')).to.include(ALT_CHECK);
+        type(altInput(), 'Old alt');
+        blur(altInput());
+        await settle();
+        expect(writes()).to.deep.equal([]);
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+        await element._commitText(fieldAt(1), 'Changed');
+        await settle();
+        expect(writes('setText'), 'the unrelated write happened').to.have.length(1);
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+      });
+
+      it('is not dismissed by a failed alt write or by discarding it', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        host.fail = 'WRITE_FAILED';
+        mount();
+        type(altInput(), 'Attempt');
+        blur(altInput());
+        await settle();
+        expect(writes(), 'the write was attempted').to.have.length(1);
+        expect(element._fieldError).to.not.equal('');
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+        host.fail = null;
+        element._discardDrafts();
+        mount();
+        expect(altInput().value).to.equal('Old alt');
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+      });
+
+      it('is dismissed by an acknowledged alt text write', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        mount();
+        type(altInput(), 'Reviewed');
+        blur(altInput());
+        await settle();
+        expect(writes()).to.have.length(1);
+        expect(issuesFor('Image 1')).to.deep.equal([]);
+      });
+
+      it('is dismissed by an acknowledged Decorative toggle', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        mount();
+        decorative().click();
+        await settle();
+        expect(writes().map(({ value }) => value)).to.deep.equal(['']);
+        expect(issuesFor('Image 1')).to.deep.equal([]);
+      });
+
+      it('is dismissed by unchecking Decorative on a replaced decorative image', async () => {
+        load([{ src: IMAGE(1), alt: '' }]);
+        await replace();
+        mount();
+        expect([decorative().checked, altInput().disabled]).to.deep.equal([true, true]);
+        expect(describedText(decorative())).to.include(ALT_CHECK);
+        decorative().click();
+        await settle();
+        expect(writes().map(({ value }) => value)).to.deep.equal([null]);
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_MISSING]);
+      });
+
+      it('is dismissed without a write by Enter on unchanged text', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        mount();
+        altInput().dispatchEvent(new FocusEvent('focus'));
+        enter(altInput());
+        await settle();
+        expect(writes()).to.deep.equal([]);
+        expect(issuesFor('Image 1')).to.deep.equal([]);
+      });
+
+      it('is not dismissed by Enter on text a collaborator has since changed', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        mount();
+        const input = altInput();
+        input.dispatchEvent(new FocusEvent('focus'));
+        collaborate((next) => setAltIn(next, 0, 'Collaborator alt'));
+        enter(input);
+        await settle();
+        expect(writes()).to.deep.equal([]);
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+      });
+
+      it('rejects an alt draft from before the replacement instead of writing it to the new image', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        mount();
+        type(altInput(), 'Describes the old image');
+        const upload = gate();
+        host.uploadGate = upload.promise;
+        const replacing = startReplace();
+        blur(altInput());
+        upload.release();
+        await replacing;
+        await settle();
+        expect(host.requests.flatMap(({ changes }) => changes.map(({ type: kind }) => kind))).to.deep.equal(['setImage']);
+        expect(element._fieldErrorCode).to.equal('STALE_LIVE');
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+      });
+
+      [
+        ['the picker is cancelled', async () => {
+          element._chooseImage(fieldAt(0), pickerEvent);
+          await element._uploadImage({ target: { files: [], value: '' } });
+        }],
+        ['the upload fails', async () => {
+          host.uploadFail = 'UPLOAD_FAILED';
+          await startReplace();
+        }],
+        ['the image write fails', async () => {
+          host.fail = 'WRITE_FAILED';
+          await startReplace();
+        }],
+        ['the document changes during upload', async () => {
+          const upload = gate();
+          host.uploadGate = upload.promise;
+          const replacing = startReplace();
+          collaborate((next) => setAltIn(next, 0, 'Changed meanwhile'));
+          upload.release();
+          await replacing;
+        }],
+      ].forEach(([name, run]) => {
+        it(`creates no reminder when ${name}`, async () => {
+          load([{ src: IMAGE(1), alt: 'Old alt' }]);
+          await run();
+          await settle();
+          host.fail = null;
+          expect(writes('setImageAlt')).to.deep.equal([]);
+          expect(element.validation.issues.filter(({ message }) => message === ALT_CHECK)).to.deep.equal([]);
+        });
+      });
+
+      it('settles a review against its exact reply and keeps a newer collaborator alt that arrived first', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        mount();
+        host.afterWrite = () => collaborate((next) => setAltIn(next, 0, 'Collaborator alt'));
+        type(altInput(), 'Reviewed');
+        blur(altInput());
+        await settle();
+        expect(writes()).to.deep.equal([{ type: 'setImageAlt', target: rowTarget(0), value: 'Reviewed' }]);
+        expect(element._session.snapshot.revision, 'the live snapshot is newer than the reply').to.equal(4);
+        expect(element._fieldError).to.equal('');
+        expect(issuesFor('Image 1'), 'the exact reply acknowledges the review').to.deep.equal([]);
+        mount();
+        expect(altInput().value, 'the newer live alt is not overwritten').to.equal('Collaborator alt');
+        expect(host.requests, 'no write over the collaborator').to.have.length(2);
+      });
+
+      it('reports a stripped Decorative from the exact reply even when a later live snapshot has an empty alt', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        host.storeAlt = (value) => (value === '' ? null : value);
+        host.afterWrite = () => collaborate((next) => setAltIn(next, 0, ''));
+        mount();
+        decorative().click();
+        await settle();
+        expect(writes().map(({ value }) => value)).to.deep.equal(['']);
+        expect(JSON.parse(imageIn(host.doc, 0).imageAltState)).to.deep.equal([STORED(1), '']);
+        expect(element._fieldError, 'the reply, not the latest snapshot, shows the intent was not stored')
+          .to.not.equal('');
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+        expect(host.requests).to.have.length(2);
+      });
+
+      [
+        ['an alt write', (input) => {
+          type(input, 'Reviewed before');
+          blur(input);
+        }],
+        ['an unchanged Enter', (input) => {
+          input.dispatchEvent(new FocusEvent('focus'));
+          enter(input);
+        }],
+      ].forEach(([name, review]) => {
+        it(`does not let ${name} submitted before a later replacement settle the newer reminder`, async () => {
+          // Both uploads are stored at the same URL, so only the per-replacement token tells them apart.
+          host.storeSrc = () => STORED(1);
+          load([{ src: IMAGE(1), alt: 'Old alt' }]);
+          await replace();
+          expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+          mount();
+          const input = altInput();
+          const upload = gate();
+          host.uploadGate = upload.promise;
+          const replacing = startReplace();
+          review(input);
+          upload.release();
+          await replacing;
+          await settle();
+          expect(writes('setImage'), 'the later replacement happened').to.have.length(2);
+          expect(fieldAt(0).value).to.equal(STORED(1));
+          expect(issuesFor('Image 1')).to.include(ALT_CHECK);
+        });
+      });
+
+      it('forgets reminders on disconnect and reconnect', async () => {
+        load([{ src: IMAGE(1), alt: 'Old alt' }]);
+        await replace();
+        expect(issuesFor('Image 1')).to.deep.equal([ALT_CHECK]);
+        element.remove();
+        document.body.append(element);
+        await flush();
+        await flush();
+        element._actions = sdk.actions;
+        element._hashState = {};
+        element._imagePreviews?.dispose?.();
+        element._imagePreviews = null;
+        deliver(host.doc);
+        define();
+        expect(fieldAt(0).value).to.equal(STORED(1));
+        expect(issuesFor('Image 1')).to.deep.equal([]);
+      });
+
+      describe('a replaced source duplicated into another image', () => {
+        const retarget = (next) => next.blocks[0].rows.forEach((row, rowIndex) => {
+          row.cells[0].fields[0].target = rowTarget(rowIndex);
+        });
+        const duplicate = async () => {
+          load([{ src: IMAGE(1), alt: 'Kept' }, { src: IMAGE(2), alt: 'Kept' }]);
+          await replace(0);
+          collaborate((next) => {
+            imageIn(next, 1).value = STORED(1);
+            setAltIn(next, 1, 'Kept');
+          });
+          expect([issuesFor('Image 1'), issuesFor('Image 2')]).to.deep.equal([[ALT_CHECK], [ALT_CHECK]]);
+        };
+
+        [
+          ['an acknowledged alt write', () => {
+            type(altInput(0), 'Reviewed');
+            blur(altInput(0));
+          }],
+          ['Enter on unchanged text', () => {
+            altInput(0).dispatchEvent(new FocusEvent('focus'));
+            enter(altInput(0));
+          }],
+        ].forEach(([name, review]) => {
+          it(`settles only the reviewed copy on ${name}`, async () => {
+            await duplicate();
+            mount();
+            review();
+            await settle();
+            expect([issuesFor('Image 1'), issuesFor('Image 2')]).to.deep.equal([[], [ALT_CHECK]]);
+          });
+        });
+
+        it('does not revive a removed copy\'s review for a copy reinserted in its place', async () => {
+          await duplicate();
+          mount();
+          altInput(0).dispatchEvent(new FocusEvent('focus'));
+          enter(altInput(0));
+          await settle();
+          expect([issuesFor('Image 1'), issuesFor('Image 2')]).to.deep.equal([[], [ALT_CHECK]]);
+          // A is deleted and the unreviewed copy B moves into its row; another image takes B's row.
+          collaborate((next) => {
+            next.blocks[0].rows.reverse();
+            retarget(next);
+            imageIn(next, 1).value = IMAGE(3);
+            setAltIn(next, 1, 'Other');
+          });
+          expect(fieldAt(0).value).to.equal(STORED(1));
+          expect(issuesFor('Image 1'), 'the unreviewed copy moved up').to.deep.equal([ALT_CHECK]);
+          // A new copy with A's source and alt is inserted where A was, and B moves back.
+          collaborate((next) => {
+            next.blocks[0].rows.reverse();
+            retarget(next);
+            imageIn(next, 0).value = STORED(1);
+            setAltIn(next, 0, 'Kept');
+          });
+          expect(fieldAt(0).imageAltState).to.equal(JSON.stringify([STORED(1), 'Kept']));
+          expect([issuesFor('Image 1'), issuesFor('Image 2')]).to.deep.equal([[ALT_CHECK], [ALT_CHECK]]);
+        });
+      });
+
+      it('keeps an untouched whitespace-only alt on a passive focus and blur, and keeps both advisories', async () => {
+        load([{ src: IMAGE(1), alt: '  ' }]);
+        await replace();
+        mount();
+        altInput().dispatchEvent(new FocusEvent('focus'));
+        blur(altInput());
+        await settle();
+        expect(writes()).to.deep.equal([]);
+        mount();
+        expect(altInput().value).to.equal('  ');
+        expect(fieldAt(0).imageAltState).to.equal(JSON.stringify([STORED(1), '  ']));
+        expect(issuesFor('Image 1')).to.have.members([ALT_MISSING, ALT_CHECK]);
+        type(altInput(), ' ');
+        blur(altInput());
+        await settle();
+        expect(writes(), 'an actual whitespace edit still removes the attribute').to.deep.equal([
+          { type: 'setImageAlt', target: rowTarget(0), value: null },
+        ]);
+      });
+
+      it('keeps a multi-line alt on a passive focus and blur though the input strips its line breaks', async () => {
+        load([{ src: IMAGE(1), alt: 'First\nSecond' }]);
+        mount();
+        expect(altInput().value).to.equal('FirstSecond');
+        altInput().dispatchEvent(new FocusEvent('focus'));
+        blur(altInput());
+        await settle();
+        expect(writes()).to.deep.equal([]);
+        expect(fieldAt(0).imageAltState).to.equal(JSON.stringify([IMAGE(1), 'First\nSecond']));
+        mount();
+        type(altInput(), 'First Second');
+        blur(altInput());
+        await settle();
+        expect(writes(), 'an actual edit still writes').to.deep.equal([
+          { type: 'setImageAlt', target: rowTarget(0), value: 'First Second' },
+        ]);
+      });
+    });
+
+    describe('documentation and styles (AC6)', () => {
+      it('documents alt text editing, Decorative and both advisories in the README', async () => {
+        const response = await fetch('/tools/block-editor/README.md');
+        expect(response.ok).to.equal(true);
+        const source = await response.text();
+        const readme = source.replace(/\s+/g, ' ');
+        const has = (text) => readme.includes(text);
+        expect(/^\|[^|\n]*alt text[^|\n]*\|/im.test(source), 'an authoring task row mentions alt text').to.equal(true);
+        expect(['alt=""', 'Decorative', ALT_MISSING, ALT_CHECK].filter((text) => !has(text)), 'missing text')
+          .to.deep.equal([]);
+        expect(readme.split(/(?<=[.!?])\s/).some((sentence) => /\bEnter\b/.test(sentence) && /\balt\b/i.test(sentence)), 'Enter is documented for alt text')
+          .to.equal(true);
+        expect(has('Existing alt text and enclosing links are preserved'), 'obsolete sentence removed').to.equal(false);
+        expect(has('AEM Assets browsing is not supported'), 'AEM Assets limitation kept').to.equal(true);
+      });
+
+      // Each explanation must sit in one paragraph or table row; wording and Markdown may vary.
+      const missingExplanations = (source) => {
+        const blocks = source.split(/\n\s*\n|\n(?=\s*\|)/).map((block) => block.replace(/[*_`]/g, '').replace(/\s+/g, ' '));
+        const explained = (...patterns) => blocks.some((block) => patterns.every((pattern) => pattern.test(block)));
+        const alt = /\balt\b/i;
+        const removes = /\b(remov\w*|delet\w*|drop\w*|no alt attribute|without an? alt)/i;
+        return Object.entries({
+          'Replace keeps the old alt and asks for review until confirmed': explained(
+            /\breplac\w*/i,
+            alt,
+            /\b(keep\w*|kept|preserv\w*|retain\w*|stays?|unchanged)\b/i,
+            /\b(review\w*|confirm\w*|check alt text)/i,
+          ),
+          'clearing the field removes the alt attribute': explained(/\b(clear\w*|empty\w*|blank)\b/i, alt, removes),
+          'unchecking Decorative removes the alt attribute': explained(/\buncheck\w*|\bturn\w* off\b|\bclear\w* decorative/i, /decorative/i, removes),
+          'the replacement reminder lasts only for the session': explained(
+            /\b(session|until (you )?(reload|close|reopen)\w*|not (saved|stored|kept))\b/i,
+            /\b(reminder|check alt text|warning|advisory)\b/i,
+          ),
+        }).filter(([, ok]) => !ok).map(([name]) => name);
+      };
+
+      it('mutation check: the README explanation check rejects a README with only the key strings', () => {
+        const shallow = [
+          '| Edit alt text | Use Enter for alt. |',
+          '',
+          'Decorative sets alt="". Replace image. Clear field.',
+          '',
+          `Warnings: ${ALT_MISSING} ${ALT_CHECK}. AEM Assets browsing is not supported.`,
+        ].join('\n');
+        expect(missingExplanations(shallow)).to.have.length(4);
+        const explained = [
+          '**Replace** keeps the existing alt text and shows *Check alt text* until you review and confirm it.',
+          '',
+          'Clearing the alt field removes the `alt` attribute; check Decorative for `alt=""`.',
+          '',
+          'Unchecking Decorative removes the alt attribute.',
+          '',
+          'The Check alt text reminder lasts only for this editing session.',
+        ].join('\n');
+        expect(missingExplanations(explained), 'the check accepts reworded Markdown').to.deep.equal([]);
+      });
+
+      it('explains Replace review, clearing versus Decorative, and the session-only reminder in the README', async () => {
+        const response = await fetch('/tools/block-editor/README.md');
+        expect(response.ok).to.equal(true);
+        expect(missingExplanations(await response.text()), 'README explanations missing').to.deep.equal([]);
+      });
+
+      it('styles a Decorative checkbox in the choice treatment like the radio choices', async () => {
+        const response = await fetch('/tools/block-editor/block-editor.css');
+        expect(response.ok).to.equal(true);
+        const sheet = new CSSStyleSheet();
+        await sheet.replace(await response.text());
+        const styled = document.createElement('div');
+        const root = styled.attachShadow({ mode: 'open' });
+        root.adoptedStyleSheets = [sheet];
+        root.innerHTML = `<label class="ew-block-choice"><input type="checkbox">Decorative</label>
+          <label class="ew-block-choice"><input type="checkbox" disabled>Decorative</label>`;
+        document.body.append(styled);
+        try {
+          const [enabled, disabled] = root.querySelectorAll('input');
+          const style = getComputedStyle(enabled);
+          expect([style.flexGrow, style.flexShrink]).to.deep.equal(['0', '0']);
+          expect([style.marginTop, style.marginRight, style.marginBottom, style.marginLeft])
+            .to.deep.equal(['0px', '0px', '0px', '0px']);
+          expect(getComputedStyle(disabled).cursor).to.equal('not-allowed');
+        } finally {
+          styled.remove();
+        }
       });
     });
   });

@@ -383,7 +383,8 @@
 }
 
 /* Outranks `.ew-block-list-item input`, which stretches text inputs in list items. */
-.ew-block-choice > input[type='radio'] {
+.ew-block-choice > input[type='radio'],
+.ew-block-choice > input[type='checkbox'] {
   flex: none;
   width: auto;
   min-width: 0;
@@ -391,7 +392,8 @@
   cursor: inherit;
 }
 
-.ew-block-choice > input[type='radio']:disabled {
+.ew-block-choice > input[type='radio']:disabled,
+.ew-block-choice > input[type='checkbox']:disabled {
   cursor: not-allowed;
 }
 

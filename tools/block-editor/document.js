@@ -129,6 +129,8 @@ function describeField(element, target) {
       tagName: element.tagName,
       value: images[0].getAttribute('src') || '',
       alt: images[0].alt,
+      // Source and raw alt, where null is a missing attribute and '' is a decorative image.
+      imageAltState: JSON.stringify([images[0].getAttribute('src') || '', images[0].getAttribute('alt')]),
       target,
       readOnly: images.length !== 1 || !!element.textContent.trim(),
     };
@@ -824,8 +826,11 @@ function applyChange(table, change, codec, richValue) {
       source.removeAttribute('type');
     });
   } else if (change.type === 'setImageAlt' && descriptor.type === 'image') {
+    const { value } = change;
+    if (value !== null && typeof value !== 'string') throw fail('INVALID_CHANGE', 'Alt text must be a string or null.');
     const image = element.matches('img') ? element : element.querySelector('img');
-    image.setAttribute('alt', String(change.value));
+    if (value === null) image.removeAttribute('alt');
+    else image.setAttribute('alt', value);
   } else if (change.type === 'setText' && descriptor.type === 'text') {
     replaceText(textContainer(element.matches('a') ? element : element.querySelector('a') || element), change.value);
   } else if (change.type === 'setLink' && descriptor.href !== undefined) {
@@ -919,9 +924,61 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
     return siteType;
   };
   const base = `${previewOrigin}${pathname}`;
+  // DA stores a decorative alt="" but leaves the empty attribute out of the live HTML it shares, so an image
+  // without alt is either. This session's own image writes, then the saved page, say which, by source.
+  const keptAlt = new Map();
+  let savedAlt = null;
+  let savedLoad = null;
+  const savedAltFor = (src, count, index) => {
+    const alts = savedAlt?.get(src);
+    if (!alts) return null;
+    if (alts.length === count) return alts[index];
+    return alts.every((alt) => alt === '') ? '' : null;
+  };
+  // An image write is remembered for that image only: its source and its place among images with that source.
+  const sourceOf = (image) => image.getAttribute('src') || '';
+  const occurrence = (src, index) => JSON.stringify([src, index]);
+  const restoreAlt = (doc) => {
+    const images = [...doc.querySelectorAll('main img')];
+    if (images.every((image) => image.hasAttribute('alt'))) return doc;
+    loadSavedAlt();
+    Map.groupBy(images, sourceOf).forEach((group, src) => {
+      group.forEach((image, index) => {
+        if (image.hasAttribute('alt')) return;
+        const key = occurrence(src, index);
+        const alt = keptAlt.has(key) ? keptAlt.get(key) : savedAltFor(src, group.length, index);
+        if (alt === '') image.setAttribute('alt', '');
+      });
+    });
+    return doc;
+  };
+  // Records what an image write sends, so its reply reads back as written; the returned function undoes it.
+  const keepAlt = (element, changes) => {
+    const before = new Map(keptAlt);
+    changes.filter(({ type }) => type === 'setImageAlt' || type === 'setImage').forEach((change) => {
+      const table = blockTable(element);
+      const field = fieldElement(table, change.target);
+      const image = field?.matches('img') ? field : field?.querySelector('img');
+      if (!image) return;
+      const src = sourceOf(image);
+      const same = (root) => [...root.querySelectorAll('img')].filter((other) => sourceOf(other) === src);
+      // Fields read a table copy of the block, so count the images with this source before the block too.
+      const all = same(element.ownerDocument.querySelector('main') ?? element.ownerDocument);
+      const first = all.findIndex((other) => element.contains(other));
+      const earlier = first === -1 ? all.length : first;
+      const key = occurrence(src, earlier + same(table).indexOf(image));
+      if (!image.hasAttribute('alt')) keptAlt.set(key, null);
+      else if (image.getAttribute('alt') === '') keptAlt.set(key, '');
+      else keptAlt.delete(key);
+    });
+    return () => {
+      keptAlt.clear();
+      before.forEach((alt, key) => keptAlt.set(key, alt));
+    };
+  };
   // Fields read the cleaned document; rich cells keep the host's raw cell HTML for the codec to clean.
   const describeLive = (html) => {
-    const rawDoc = parse(html);
+    const rawDoc = restoreAlt(parse(html));
     const doc = cleanLive(rawDoc.cloneNode(true));
     if (!doc.querySelector('main')) throw fail('INVALID_LIVE', 'The live document has no main content.');
     const elements = sourceBlocks(doc);
@@ -959,6 +1016,22 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
     onSnapshot?.(snapshot);
     return snapshot;
   };
+  // Read once, and only when the live HTML has an image without alt; a failed read restores nothing.
+  function loadSavedAlt() {
+    if (savedLoad || typeof sdk.actions.daFetch !== 'function') return;
+    savedLoad = sdk.actions.daFetch(`${admin}/source${documentId}`)
+      .then((response) => (response.ok ? response.text() : ''))
+      .catch(() => '')
+      .then((html) => {
+        const images = parse(html).querySelectorAll('main img');
+        savedAlt = new Map([...Map.groupBy(images, (image) => image.getAttribute('src') || '')]
+          .map(([src, group]) => [src, group.map((image) => image.getAttribute('alt'))]));
+        if (disposed || !live || !savedAlt.size) return;
+        const { index, editable } = live;
+        live = { ...describeLive(live.html), index, editable };
+        publish();
+      });
+  }
   const rawCell = (state, { rowIndex, cellIndex }) => {
     const block = state.raw[state.index];
     return block && blockTable(block).rows[rowIndex + 1]?.cells[cellIndex];
@@ -1024,7 +1097,8 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
         || (index !== null && (!Number.isSafeInteger(index) || index < 0))) {
         throw fail('INVALID_LIVE', 'The host did not provide a valid live document and block selection.');
       }
-      if (!live || live.html !== html) live = described ?? describeLive(html);
+      // A write's own description wins even for identical HTML: what an image without alt means can change.
+      if (described || !live || live.html !== html) live = described ?? describeLive(html);
       live.index = index;
       live.editable = editable;
       return publish();
@@ -1085,7 +1159,7 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
         const expected = { html: live.html, blockIndex: live.index };
         if (rich) auditRawCell(codec, rich);
         const sent = rich && codec.inspectCell(rich.value);
-        const doc = parseLive(live.html);
+        const doc = restoreAlt(parseLive(live.html));
         const elements = sourceBlocks(doc);
         let element = elements[live.index];
         request.changes.forEach((change) => {
@@ -1093,10 +1167,18 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
           applyChange(table, change, codec, sent);
           element = writeTable(element, table, change);
         });
+        const forget = keepAlt(element, request.changes);
+        let result;
         sending = true;
-        const result = await sdk.actions.sendHTML(element.outerHTML, { replace: true, expected });
+        try {
+          result = await sdk.actions.sendHTML(element.outerHTML, { replace: true, expected });
+        } catch (error) {
+          forget();
+          throw error;
+        }
         if (disposed) throw fail('WRONG_DOCUMENT', 'The extension was closed.');
         if (!result?.ok) {
+          forget();
           const message = result?.message || 'Unable to replace the live block.';
           throw Object.assign(fail(result?.error || 'REPLACE_FAILED', message), { unsent: true });
         }

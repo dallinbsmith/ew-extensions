@@ -36,18 +36,25 @@ describe('block editor live HTML replacement adapter', () => {
   let actions;
   let snapshots;
   let calls;
+  let sourceReads;
   let resultError;
 
   beforeEach(() => {
     live = original;
     snapshots = [];
     calls = [];
+    sourceReads = [];
     resultError = null;
     sdk = {
       project: { org: 'org', repo: 'site', path: '/page' },
       capabilities: { sendHTMLReplace: 1 },
       actions: {
         daFetch: async (url) => {
+          // The saved-page read for dropped empty alts has its own log, so call counts stay about writes.
+          if (url.includes('/source/')) {
+            sourceReads.push(url);
+            return new Response('', { status: 404 });
+          }
           calls.push(['daFetch', url]);
           return new Response(JSON.stringify({ library: { data: [] } }));
         },
@@ -631,9 +638,10 @@ describe('block editor live HTML replacement adapter', () => {
     await expectError(apply({ type: 'setImageAlt', target: target({ fieldIndex: 3 }), value: 'Alt' }), 'READ_ONLY');
   });
 
-  it('uses live selection immediately without reading saved source or requiring a saved/live match', () => {
+  it('uses live selection immediately without waiting for saved source or requiring a saved/live match', () => {
     select();
     expect(calls).to.have.length(0);
+    expect(sourceReads, 'only an image without alt asks the saved page what it means').to.deep.equal(['https://admin.da.live/source/org/site/page.html']);
     expect(latest().editable).to.equal(true);
     expect(latest().documentId).to.equal('/org/site/page.html');
     expect(latest().blocks[0].rows[0].cells[0].fields[3].previewSrc)
@@ -1330,6 +1338,199 @@ describe('block editor live HTML replacement adapter', () => {
     expect(source.getAttribute('media')).to.equal('(min-width: 600px)');
     expect(source.hasAttribute('type')).to.equal(false);
     expect(source.hasAttribute('sizes')).to.equal(false);
+  });
+  describe('image alt text (A-09)', () => {
+    const plain = '<picture><img src="/media.png"></picture>';
+    const responsive = '<a href="/destination"><picture><source srcset="/small.png 1x, /large.png 2x" type="image/png" sizes="50vw" media="(min-width: 600px)"><img src="/media.png" srcset="/large.png 2x" sizes="50vw" width="100" height="50" alt="Old alt"></picture></a>';
+    const withImage = (markup) => original.replace(plain, markup);
+    const imageField = (snapshot = latest()) => snapshot.blocks[0].rows[0].cells[0].fields[3];
+    const parsed = () => new DOMParser().parseFromString(live, 'text/html');
+    const sends = () => calls.filter(([action]) => action === 'sendHTML');
+    const setAlt = (value, extra = {}) => apply({ type: 'setImageAlt', target: target({ fieldIndex: 3 }), value, ...extra });
+    const otherAttributes = (node) => [...node.attributes].filter(({ name }) => name !== 'alt')
+      .map(({ name, value }) => [name, value]);
+
+    it('describes absent, empty, whitespace and literal alt as distinct raw states with the source', () => {
+      [
+        ['<img src="/media.png">', '', null],
+        ['<img src="/media.png" alt="">', '', ''],
+        ['<img src="/media.png" alt="   ">', '   ', '   '],
+        ['<img src="/media.png" alt="A &quot;cat&quot; &amp; &lt;b&gt;dog&lt;/b&gt;">', 'A "cat" & <b>dog</b>', 'A "cat" & <b>dog</b>'],
+      ].forEach(([markup, alt, raw]) => {
+        live = withImage(`<picture>${markup}</picture>`);
+        select();
+        expect(imageField()).to.include({
+          type: 'image', value: '/media.png', alt, readOnly: false, imageAltState: JSON.stringify(['/media.png', raw]),
+        });
+      });
+    });
+
+    it('describes an editable image without a source with an empty source in its state', () => {
+      live = withImage('<picture><img alt="No source"></picture>');
+      select();
+      expect(imageField()).to.include({
+        type: 'image', value: '', readOnly: false, imageAltState: JSON.stringify(['', 'No source']),
+      });
+    });
+
+    it('writes literal alt text through the guarded replacement, changing nothing but the alt attribute', async () => {
+      live = withImage(responsive);
+      select();
+      const before = parsed();
+      const expectedHtml = live;
+      const value = '  He said "hi" & <b>bye</b> \'now\'  ';
+      const result = await setAlt(value);
+      expect(sends()).to.have.length(1);
+      expect(sends()[0][2]).to.deep.equal({ replace: true, expected: { html: expectedHtml, blockIndex: 0 } });
+      const after = parsed();
+      const image = after.querySelector('img');
+      expect(image.getAttribute('alt')).to.equal(value);
+      expect(after.querySelector('b'), 'alt text is never parsed as markup').to.equal(null);
+      expect(otherAttributes(image)).to.deep.equal(otherAttributes(before.querySelector('img')));
+      expect(after.querySelector('source').outerHTML).to.equal(before.querySelector('source').outerHTML);
+      expect(image.closest('a')?.getAttribute('href')).to.equal('/destination');
+      expect(after.querySelectorAll('img, picture, source, a[href="/destination"]')).to.have.length(4);
+      expect(live).to.include('Keep outside content').and.include('Unique title');
+      const state = JSON.stringify(['/media.png', value]);
+      expect(imageField().imageAltState).to.equal(state);
+      expect(imageField(result.reply).imageAltState, 'the exact reply carries the stored state').to.equal(state);
+    });
+
+    it('writes Decorative as a present empty alt and removes the attribute for null', async () => {
+      live = withImage(responsive);
+      select();
+      const before = parsed();
+      await setAlt('');
+      let image = parsed().querySelector('img');
+      expect([image.hasAttribute('alt'), image.getAttribute('alt')]).to.deep.equal([true, '']);
+      expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', '']));
+      await setAlt(null);
+      image = parsed().querySelector('img');
+      expect(image.hasAttribute('alt')).to.equal(false);
+      expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', null]));
+      expect(imageField().alt).to.equal('');
+      expect(otherAttributes(image)).to.deep.equal(otherAttributes(before.querySelector('img')));
+      expect(parsed().querySelector('source').outerHTML).to.equal(before.querySelector('source').outerHTML);
+      expect(image.closest('a')?.getAttribute('href')).to.equal('/destination');
+      expect(sends()).to.have.length(2);
+    });
+
+    describe('when the live HTML drops an empty alt', () => {
+      const settle = () => new Promise((resolve) => { setTimeout(resolve); });
+      const sentImage = (index) => new DOMParser().parseFromString(sends()[index][1], 'text/html').querySelector('img');
+      const dropEmptyAlt = () => {
+        const send = sdk.actions.sendHTML;
+        sdk.actions.sendHTML = async (html, options) => {
+          const result = await send(html, options);
+          live = live.replaceAll(' alt=""', '');
+          return result.ok ? { ...result, html: live } : result;
+        };
+      };
+      const savedPage = (markup) => {
+        sdk.actions.daFetch = async (url) => {
+          sourceReads.push(url);
+          return new Response(withImage(markup));
+        };
+      };
+
+      it('keeps Decorative, then a cleared alt, as written when the reply omits the empty attribute', async () => {
+        dropEmptyAlt();
+        select();
+        const result = await setAlt('');
+        expect([sentImage(0).hasAttribute('alt'), sentImage(0).getAttribute('alt')]).to.deep.equal([true, '']);
+        expect(parsed().querySelector('img').hasAttribute('alt'), 'the host omits it').to.equal(false);
+        expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', '']));
+        expect(imageField(result.reply).imageAltState).to.equal(JSON.stringify(['/media.png', '']));
+        await setAlt(null);
+        expect(sentImage(1).hasAttribute('alt')).to.equal(false);
+        expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', null]));
+      });
+
+      it('keeps Decorative on the image written, not on another image with the same source', async () => {
+        live = original.replace('</main>', `<div><div class="hero"><div><div>${plain}</div></div></div></div></main>`);
+        dropEmptyAlt();
+        select();
+        await setAlt('');
+        expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', '']));
+        select(1);
+        expect(latest().blocks[1].rows[0].cells[0].fields[0].imageAltState).to.equal(JSON.stringify(['/media.png', null]));
+      });
+
+      it('reads a decorative image from the saved page and keeps it through another field write', async () => {
+        dropEmptyAlt();
+        savedPage('<picture><img src="/media.png" alt=""></picture>');
+        select();
+        await settle();
+        expect(sourceReads).to.deep.equal(['https://admin.da.live/source/org/site/page.html']);
+        expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', '']));
+        await apply({ type: 'setText', target: target(), value: 'New title' });
+        expect(sentImage(0).getAttribute('alt'), 'an unrelated write does not drop Decorative').to.equal('');
+        expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', '']));
+      });
+
+      it('leaves an image without alt in the saved page as missing, and forgets a write the host refused', async () => {
+        savedPage('<picture><img src="/media.png"></picture>');
+        select();
+        await settle();
+        expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', null]));
+        resultError = 'REPLACE_FAILED';
+        await expectError(setAlt(''), 'REPLACE_FAILED');
+        resultError = null;
+        select(0, `${live} `);
+        expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', null]));
+        expect(sourceReads, 'the saved page is read once').to.have.length(1);
+      });
+    });
+
+    it('writes alt on an editable image that has no source', async () => {
+      live = withImage('<picture><img></picture>');
+      select();
+      await setAlt('Described');
+      const image = parsed().querySelector('img');
+      expect([image.hasAttribute('src'), image.getAttribute('alt')]).to.deep.equal([false, 'Described']);
+    });
+
+    it('rejects values other than a string or null without sending HTML', async () => {
+      live = withImage(responsive);
+      select();
+      const before = live;
+      for (const value of [undefined, 0, 1, false, true, {}, ['x'], { toString: () => 'x' }]) {
+        await expectError(setAlt(value), 'INVALID_CHANGE');
+      }
+      await expectError(apply({ type: 'setImageAlt', target: target({ fieldIndex: 3 }) }), 'INVALID_CHANGE');
+      expect(sends()).to.have.length(0);
+      expect(live).to.equal(before);
+    });
+
+    it('rejects alt changes on read-only images, non-image fields and stale snapshots without sending HTML', async () => {
+      live = `<main><div><div class="cards">
+        <div><div><p><img src="/one.png" alt="One"><img src="/two.png"></p></div></div>
+        <div><div><p>Caption <img src="/three.png"></p></div></div>
+      </div></div></main>`;
+      select();
+      const fields = latest().blocks[0].rows.map((row) => row.cells[0].fields[0]);
+      expect(fields.map(({ type, readOnly }) => [type, readOnly])).to.deep.equal([['image', true], ['image', true]]);
+      for (const rowIndex of [0, 1]) {
+        await expectError(apply({ type: 'setImageAlt', target: target({ rowIndex }), value: 'No' }), 'READ_ONLY');
+      }
+      live = original;
+      select();
+      await expectError(apply({ type: 'setImageAlt', target: target(), value: 'No' }), 'INVALID_CHANGE');
+      const stale = latest();
+      select(0, original.replace('Unique title', 'Collaborator'));
+      await expectError(apply({ type: 'setImageAlt', target: target({ fieldIndex: 3 }), value: 'No' }, stale), 'STALE_LIVE');
+      expect(sends()).to.have.length(0);
+    });
+
+    it('keeps a decorative empty alt when the image is replaced', async () => {
+      live = withImage('<picture><img src="/media.png" alt=""></picture>');
+      select();
+      await apply({ type: 'setImage', target: target({ fieldIndex: 3 }), src: 'https://content.da.live/new.jpg' });
+      const image = parsed().querySelector('img');
+      expect([image.getAttribute('src'), image.hasAttribute('alt'), image.getAttribute('alt')])
+        .to.deep.equal(['https://content.da.live/new.jpg', true, '']);
+      expect(imageField().imageAltState).to.equal(JSON.stringify(['https://content.da.live/new.jpg', '']));
+    });
   });
   it('rejects invalid, empty, oversized and unsafe filenames before uploading', async () => {
     select();

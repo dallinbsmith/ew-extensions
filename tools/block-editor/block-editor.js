@@ -54,6 +54,17 @@ const ADD_ICON_SRC = `${codeBase}/img/icons/s2-icon-addcircle-20-n.svg`;
 const DELETE_ICON_SRC = `${codeBase}/img/icons/s2-icon-delete-20-n.svg`;
 const MAX_ITEM_TEXT_LENGTH = 30;
 const OUT_OF_SYNC_ERRORS = new Set(['STALE_REVISION', 'STALE_LIVE', 'WRONG_DOCUMENT', 'WRONG_SELECTION']);
+const ALT_STATE = 'imageAltState';
+const ALT_MISSING = 'Add alt text or mark the image decorative.';
+const ALT_CHECK = 'Check alt text for the new image';
+// Cleared or whitespace-only text removes the attribute; only Decorative writes an empty alt.
+const altToken = (src, text) => JSON.stringify([src, text.trim() ? text : null]);
+const imagesWith = (blocks, src) => blocks
+  .flatMap((block) => block.rows.flatMap((row) => row.cells.flatMap((cell) => cell.fields)))
+  .filter((field) => field.type === 'image' && field.value === src);
+const locations = (images) => JSON.stringify(images.map((image) => targetKey(image.target)));
+const replyField = (reply, target) => reply?.blocks?.find((block) => sameTarget(block.target, target))
+  ?.rows[target.rowIndex]?.cells[target.cellIndex]?.fields[target.fieldIndex];
 
 const inList = (values, value) => values.some((choice) => choice.value === value);
 // A running document operation does not lock radios: the write queue serializes the choice.
@@ -142,6 +153,8 @@ export class EwBlockProperties extends LitElement {
     this._fieldWriteQueue = Promise.resolve();
     this._imagePreviewError = '';
     this._imageUploadTarget = null;
+    // Replaced images whose alt text the author has not reviewed yet, by document and stored source.
+    this._altReminders = new Map();
     this._disabled = true;
     this._hostError = 'Connecting to editor…';
     this._connect();
@@ -177,6 +190,7 @@ export class EwBlockProperties extends LitElement {
     return this._projectFields().fields.flatMap((field) => {
       if (field.hidden || !field.target || field.readOnly || field.error) return [];
       const schema = field.schema ?? {};
+      if (this._isModelAlt(field)) return [this._modelAltValidation(field, schema)];
       const entry = (control, settings, listItemIndex) => ({
         key: control.key,
         field: field.label,
@@ -195,11 +209,83 @@ export class EwBlockProperties extends LitElement {
         )) : [];
       }
       // Image/list presence is not text length or list-size validation.
-      if (schema.required === true && ['image', 'list'].includes(field.type)) {
-        return [entry(field, { required: true, severity: schema.severity })];
-      }
-      return [];
+      const required = schema.required === true && ['image', 'list'].includes(field.type)
+        ? [entry(field, { required: true, severity: schema.severity })] : [];
+      return field[ALT_STATE] === undefined || field.modelField ? required : [...required, this._altValidation(field)];
     });
+  }
+
+  // A model field bound to an image's alt edits it with Alt text and Decorative; its model image field does not.
+  _isModelAlt(field) {
+    return field.modelField && field.property === 'alt' && field[ALT_STATE] !== undefined;
+  }
+
+  // A model alt field's rules check the alt text it edits. Decorative is a deliberate empty alt, so it passes,
+  // and a rule's own message replaces the missing-alt advice.
+  _modelAltValidation(field, schema) {
+    const entry = this._altValidation(field);
+    const [, alt] = JSON.parse(this._session.value(field, ALT_STATE));
+    const issues = alt !== '' && hasRules(schema) ? validateValue(alt ?? '', schema) : [];
+    return issues.length
+      ? { ...entry, issues: [...issues, ...entry.issues.filter(({ message }) => message !== ALT_MISSING)] } : entry;
+  }
+
+  // Advice only: an image without alt text is still saved.
+  _altValidation(field) {
+    const [, alt] = JSON.parse(this._session.value(field, ALT_STATE));
+    const warning = (message) => ({ severity: 'warning', message });
+    return {
+      key: `${field.key}-${alt === '' ? 'decorative' : 'alt'}`,
+      field: field.label,
+      ...(field.itemIndex === undefined ? {} : { itemIndex: field.itemIndex }),
+      issues: [
+        ...(alt === null || (alt !== '' && !alt.trim()) ? [warning(ALT_MISSING)] : []),
+        ...(this._reviewPending(field) ? [warning(ALT_CHECK)] : []),
+      ],
+    };
+  }
+
+  _reminderKey(src) {
+    return JSON.stringify([this._session.snapshot?.documentId, src]);
+  }
+
+  // Copies of a duplicated source have only their position and alt as identity, so a review covers only
+  // its own copy, and only while no copy moves and its alt is the one reviewed.
+  _reviewPending(field) {
+    const reminder = this._altReminders.get(this._reminderKey(field.value));
+    return !!reminder && !(reminder.reviewed.get(field.key) === field[ALT_STATE]
+      && reminder.locations === locations(imagesWith(this._session.snapshot.blocks, field.value)));
+  }
+
+  // Any snapshot that moves, adds or removes a copy of a replaced source drops every review of it for
+  // good, so returning to an earlier arrangement cannot revive the review of a copy that was removed.
+  _trackReminders() {
+    const { documentId, blocks } = this._session.snapshot ?? {};
+    if (!blocks) return;
+    this._altReminders.forEach((reminder, key) => {
+      const [id, src] = JSON.parse(key);
+      const current = id === documentId && locations(imagesWith(blocks, src));
+      if (current && reminder.locations !== current) {
+        Object.assign(reminder, { locations: current, reviewed: new Map() });
+      }
+    });
+  }
+
+  _review({ key, reminder }, target, blocks) {
+    const images = imagesWith(blocks, JSON.parse(key)[1]);
+    const current = locations(images);
+    if (reminder.locations !== current) Object.assign(reminder, { locations: current, reviewed: new Map() });
+    const reviewed = targetKey(target);
+    reminder.reviewed.set(reviewed, images.find((image) => targetKey(image.target) === reviewed)?.[ALT_STATE]);
+    if (images.every((image) => reminder.reviewed.get(targetKey(image.target)) === image[ALT_STATE])) {
+      this._altReminders.delete(key);
+    }
+  }
+
+  _captureReview(token) {
+    const key = this._reminderKey(JSON.parse(token)[0]);
+    const reminder = this._altReminders.get(key);
+    return reminder && { key, reminder };
   }
 
   get validation() {
@@ -475,6 +561,16 @@ export class EwBlockProperties extends LitElement {
       ${notes}`;
   }
 
+  _renderModelAlt(field, disabled, locked) {
+    const { notes } = this._renderFieldNotes(field);
+    return html`
+      <span class="ew-block-field-label" id="ew-block-field-${field.key}-label">${field.label}</span>
+      <div role="group" aria-labelledby="ew-block-field-${field.key}-label">
+        ${this._renderAltField(field, disabled, locked)}
+      </div>
+      ${notes}`;
+  }
+
   _chooseImage(field, event) {
     const request = this._captureField(field);
     if (!request) return;
@@ -510,9 +606,18 @@ export class EwBlockProperties extends LitElement {
         this._fieldError = 'The document or selected image changed during upload. Choose the intended image again.';
         return;
       }
-      await this._run('applyChanges', {
+      const result = await this._run('applyChanges', {
         ...request, changes: [{ type: 'setImage', target: request.target, src: uploaded.src }],
       });
+      if (!result || !this.isConnected || this._connection !== connection) return;
+      // The host may store the upload under another URL, so the reminder follows the source in the reply.
+      const image = replyField(result.reply, request.target);
+      if (image?.type !== 'image' || result.reply.documentId !== request.documentId) {
+        this._setFieldError({ code: 'INVALID_RESPONSE', message: 'The page did not return the replaced image. Check its alt text.' });
+        return;
+      }
+      this._altReminders.set(JSON.stringify([request.documentId, image.value]), { reviewed: new Map() });
+      this.requestUpdate();
     })();
     this._documentOperation = operation;
     try {
@@ -753,6 +858,7 @@ export class EwBlockProperties extends LitElement {
 
   _refresh() {
     const { snapshot } = this._session;
+    this._trackReminders();
     const block = snapshot?.blocks.find((entry) => sameTarget(entry.target, snapshot.selectedBlock));
     const prevName = this._name;
     const prevVariant = this._variant;
@@ -1416,6 +1522,8 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     const errorGeneration = this._fieldErrorGeneration;
     const key = session.draft(field, property, value);
     const draft = session.drafts.get(key);
+    const image = property === ALT_STATE;
+    const review = image && this._captureReview(value);
     const pending = this._fieldWriteQueue.then(async () => {
       while (this.isConnected && this._connection === connection && this._documentOperation) {
         // eslint-disable-next-line no-await-in-loop
@@ -1426,6 +1534,8 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
         || this._fieldErrorGeneration !== errorGeneration
         || OUT_OF_SYNC_ERRORS.has(this._fieldErrorCode)) return null;
       if (property === 'linkValue' && this._isHiddenKey(owner.key)) return null;
+      // Alt text and Decorative share one draft: only the latest of their queued intents is written.
+      if (image && (draft.value !== value || this._isHiddenKey(field.key))) return null;
       const edit = session.edit(field, property, value);
       if (!edit) return null;
       const current = this._fields.flatMap((entry) => [entry, ...(entry.items || [])])
@@ -1445,17 +1555,127 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
       const buttonStyle = link?.buttonStyle;
       const payload = link
         ? { href: link.href, ...(buttonStyle !== null && buttonStyle !== current.buttonStyle ? { buttonStyle } : {}) }
-        : { [property === 'href' ? 'href' : 'value']: value };
+        : { [property === 'href' ? 'href' : 'value']: image ? JSON.parse(value)[1] : value };
       const result = await this._apply(edit.request, { type, target: edit.request.target, ...payload });
-      if (result && this.isConnected && this._connection === connection
-        && session.drafts.get(key) === draft && !session.acknowledge(edit, property, value, result.reply)) {
-        this._setFieldError({ code: 'STALE_LIVE' });
-      }
+      const answered = result && this.isConnected && this._connection === connection
+        && session.drafts.get(key) === draft;
+      const acknowledged = answered && (session.acknowledge(edit, property, value, result.reply)
+        || (image && this._acknowledgeStoredAlt(edit, value, result.reply)));
+      if (answered && !acknowledged) this._setFieldError({ code: 'STALE_LIVE' });
+      if (acknowledged && image) this._settleReview(value, result.reply, edit.request.target, review);
       this.requestUpdate();
       return result;
     });
     this._fieldWriteQueue = pending;
     return pending;
+  }
+
+  // Plain text must come back exactly as sent, but the host may normalize alt text as it stores it: the
+  // exact reply for the same image source is what the page now holds, so the sidebar settles to it.
+  _acknowledgeStoredAlt(edit, sent, reply) {
+    const stored = replyField(reply, edit.request.target)?.[ALT_STATE];
+    if (!stored || JSON.parse(stored)[0] !== JSON.parse(sent)[0]
+      || !this._session.acknowledge(edit, ALT_STATE, stored, reply)) return false;
+    if (this._session.drafts.get(edit.key)?.value === sent) this._session.drafts.delete(edit.key);
+    return true;
+  }
+
+  // A reply that dropped or added the empty alt did not store what the author chose, so it is no review.
+  _settleReview(sent, reply, target, review) {
+    const [, intended] = JSON.parse(sent);
+    const [, alt] = JSON.parse(replyField(reply, target)[ALT_STATE]);
+    if ((alt === null) !== (intended === null) || (alt === '') !== (intended === '')) {
+      this._setFieldError({ code: 'ALT_NOT_STORED', message: 'The page did not keep this alt text as entered. The sidebar shows what it kept.' });
+    } else if (review && this._altReminders.get(review.key) === review.reminder) {
+      this._review(review, target, reply.blocks);
+    }
+  }
+
+  // Text identical to the stored alt is no edit, so visiting untouched whitespace-only alt keeps it. A text
+  // input strips line breaks from its value, so the stripped form of a multi-line alt is no edit either.
+  _altToken(field, text) {
+    const base = this._session.drafts.get(`${field.key}:${ALT_STATE}`)?.base ?? field[ALT_STATE];
+    const [src] = JSON.parse(this._session.value(field, ALT_STATE));
+    const [, stored] = JSON.parse(base);
+    if (text === stored || text === stored?.replace(/[\r\n]/g, '')) return JSON.stringify([src, stored]);
+    return altToken(src, text);
+  }
+
+  _draftAlt(field, text) {
+    const state = this._session.value(field, ALT_STATE);
+    const next = this._altToken(field, text);
+    this._session.drafts.get(this._session.draft(field, ALT_STATE, next)).text = text;
+    if (next !== state) this.requestUpdate();
+  }
+
+  // Enter on unchanged text confirms a replaced image's alt text without writing it.
+  _commitAlt(field, text, confirm = false) {
+    const next = this._altToken(field, text);
+    const draft = this._session.drafts.get(`${field.key}:${ALT_STATE}`);
+    if (confirm && next === (draft?.base ?? field[ALT_STATE])) return this._confirmAlt(field, next, draft);
+    return this._commitValue(field, ALT_STATE, next, 'setImageAlt');
+  }
+
+  // Lit does not reset a `.checked` it thinks is unchanged, so the box shows the queued draft on the next render.
+  _toggleDecorative(field, rendered, event) {
+    event.currentTarget.checked = rendered;
+    const [src] = JSON.parse(this._session.value(field, ALT_STATE));
+    const pending = this._commitValue(field, ALT_STATE, JSON.stringify([src, rendered ? null : '']), 'setImageAlt');
+    const draft = this._session.drafts.get(`${field.key}:${ALT_STATE}`);
+    if (draft) delete draft.text;
+    this.requestUpdate();
+    return pending;
+  }
+
+  _confirmAlt(field, token, draft) {
+    const session = this._session;
+    const connection = this._connection;
+    const errorGeneration = this._fieldErrorGeneration;
+    const request = draft ? session.capture(draft.target, draft.snapshot) : session.capture(field.target);
+    const review = this._captureReview(token);
+    if (!review) return this._fieldWriteQueue;
+    const pending = this._fieldWriteQueue.then(async () => {
+      while (this.isConnected && this._connection === connection && this._documentOperation) {
+        // eslint-disable-next-line no-await-in-loop
+        await this._documentOperation;
+      }
+      const current = this._fields.find((entry) => entry.key === field.key && !entry.readOnly);
+      if (!this.isConnected || this._connection !== connection || this._session !== session
+        || this._fieldErrorGeneration !== errorGeneration || OUT_OF_SYNC_ERRORS.has(this._fieldErrorCode)
+        || this._isHiddenKey(field.key) || !this._isFieldTargetCurrent(request)
+        || current?.[ALT_STATE] !== token || session.value(current, ALT_STATE) !== token
+        || this._altReminders.get(review.key) !== review.reminder) return null;
+      this._review(review, request.target, session.snapshot.blocks);
+      this.requestUpdate();
+      return null;
+    });
+    this._fieldWriteQueue = pending;
+    return pending;
+  }
+
+  _renderAltField(field, disabled, locked) {
+    const id = `ew-block-field-${field.key}`;
+    const [, alt] = JSON.parse(this._session.value(field, ALT_STATE));
+    const decorative = alt === '';
+    const typed = this._session.drafts.get(`${field.key}:${ALT_STATE}`)?.text;
+    const validation = this._fieldValidation(`${field.key}-${decorative ? 'decorative' : 'alt'}`);
+    const describedBy = validation.describedBy || nothing;
+    return html`
+      <label for="${id}-alt">Alt text</label>
+      <input id="${id}-alt" class="nx-input" type="text" .value=${typed ?? alt ?? ''}
+        aria-describedby=${decorative ? nothing : describedBy}
+        ?disabled=${decorative} ?readonly=${disabled}
+        @focus=${() => this._session.draft(field, ALT_STATE, this._session.value(field, ALT_STATE))}
+        @input=${(e) => this._draftAlt(field, e.target.value)}
+        @keydown=${(e) => { if (e.key === 'Enter') this._commitAlt(field, e.target.value, true); }}
+        @blur=${(e) => this._commitUnlessHidden(field, () => this._commitAlt(field, e.target.value))}>
+      <label class="ew-block-choice">
+        <input type="checkbox" id="${id}-decorative" .checked=${decorative} ?disabled=${locked}
+          aria-describedby=${decorative ? describedBy : nothing}
+          @change=${(e) => this._toggleDecorative(field, decorative, e)}>
+        Decorative
+      </label>
+      ${validation.notes}`;
   }
 
   // The preview stylesheet only styles the editing surface, so fields are published before it arrives, and
@@ -1878,6 +2098,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     const validation = image ? this._fieldValidation(field.key, image.describedBy) : null;
     let control = nothing;
     if (field.modelField && field.property === 'href') control = this._renderModelLink(field, locked);
+    else if (this._isModelAlt(field)) control = this._renderModelAlt(field, disabled, locked);
     else if (field.type === 'text' || (field.modelField && field.property !== 'value')) {
       control = this._renderTextField(field, disabled, undefined, locked);
     }
@@ -1905,6 +2126,8 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
               </button>
               ${validation.notes}
               ${image.notes}
+              ${field.target && !field.readOnly && !field.error && field[ALT_STATE] !== undefined && !field.modelField
+    ? this._renderAltField(field, disabled, locked) : nothing}
             ` : control}
             ${field.error ? html`<span class="nx-input-error-msg" role="alert">${field.error}</span>` : nothing}
             ${field.optional && !field.readOnly ? this._renderModelOptional(field) : nothing}
