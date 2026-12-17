@@ -2190,7 +2190,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
       const content = members.map((member) => this._renderField(member, configured));
       if (!section.collapsible) {
         return html`
-          <fieldset class="ew-block-field-group"><legend>${section.label}</legend>${help}${content}</fieldset>`;
+          <fieldset class="ew-block-field-container"><legend>${section.label}</legend>${help}${content}</fieldset>`;
       }
       const key = JSON.stringify([normalizeBlockName(this._name), tokenKeys(this._variant).sort(), section.id]);
       return html`

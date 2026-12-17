@@ -300,7 +300,7 @@
 }
 
 .ew-block-field-section,
-.ew-block-field-group {
+.ew-block-field-container {
   min-width: 0;
   margin: 0;
   padding: var(--s2-spacing-150, 12px);
@@ -319,18 +319,18 @@
   outline-offset: 2px;
 }
 
-.ew-block-field-group > legend {
+.ew-block-field-container > legend {
   padding: 0 var(--s2-spacing-75, 4px);
   overflow-wrap: anywhere;
 }
 
 .ew-block-field-section > .ew-block-field,
-.ew-block-field-group > .ew-block-field {
+.ew-block-field-container > .ew-block-field {
   margin-top: var(--s2-spacing-300, 24px);
 }
 
 .ew-block-item-fields > .ew-block-field-section > .ew-block-field,
-.ew-block-item-fields > .ew-block-field-group > .ew-block-field {
+.ew-block-item-fields > .ew-block-field-container > .ew-block-field {
   margin-top: var(--s2-spacing-200, 16px);
 }
 

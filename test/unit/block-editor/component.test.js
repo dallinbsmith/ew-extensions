@@ -1613,7 +1613,7 @@ describe('block editor sidebar workflow', () => {
       await selectHero();
       const { fields, configured } = element._projectFields();
       const dom = renderDom(element._renderFieldList(fields, configured));
-      const group = dom.querySelector('fieldset.ew-block-field-group');
+      const group = dom.querySelector('fieldset.ew-block-field-container');
       expect(group.querySelector(':scope > legend').textContent).to.equal('Text');
       expect(group.querySelector(':scope > .ew-block-field-help').textContent).to.equal('Headline copy');
       expect(group.querySelector(':scope > .ew-block-field label').textContent).to.contain('Title');
