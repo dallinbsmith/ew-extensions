@@ -1031,6 +1031,7 @@ describe('block editor sidebar workflow', () => {
           },
         ],
       }]);
+      index = { data: [], richtext: { data: [{ kind: 'style', name: 'glow', value: '[[glow|{text}]]' }] } };
       element._loadRich = async () => {};
       await selectHero();
       expect(element._session.rich.cellDefinitions).to.deep.equal([{
@@ -1046,7 +1047,7 @@ describe('block editor sidebar workflow', () => {
       expect(element._session.rich.inspectCell).to.equal(inspectCell);
       element._richReady = true;
       expect(renderDom(element._renderRichField(body)).querySelector('[role="alert"]').textContent)
-        .to.equal('Unknown rich text settings: sparkle, glow');
+        .to.equal('Unknown rich text settings: sparkle', 'site styles come from the rich text sheet');
       response = () => Response.json(model);
       resetBlockModelCache();
       await element._reloadLibrary();

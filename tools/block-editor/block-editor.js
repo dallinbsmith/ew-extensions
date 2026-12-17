@@ -972,6 +972,7 @@ export class EwBlockProperties extends LitElement {
         return stale || !keyed || keys(this._itemTable) === keys(selected)
           ? { found, stale } : findTemplate(this._itemTable);
       };
+      const richSettings = withPreview(richConfig(richtext), loadStylesheet);
       const skip = model && !multi;
       const { found: match, stale } = skip ? { found: null, stale: false } : await findTemplate(this._itemTable);
       if (stale) return;
@@ -990,13 +991,14 @@ export class EwBlockProperties extends LitElement {
           .map(({ target }) => ({
             type: 'richtext', rowIndex: target.rowIndex, cellIndex: target.cellIndex, multi,
           }));
+        this._richConfig = richSettings;
+        this._watchPreview(richSettings);
         this._session.rich = this._richContext();
         if (this._session.rich) await this._loadRich();
         if (loadId !== this._fieldLoadId || !this.isConnected) return;
       }
       const row = multi
         ? match?.item.dom.rows[1] ?? await getMultiBlockTemplateRow(org, site, name) : null;
-      const richSettings = withPreview(richConfig(richtext), loadStylesheet);
       if (loadId !== this._fieldLoadId || !this.isConnected) return;
       this._multiTemplateRow = row;
       if (model) return;
