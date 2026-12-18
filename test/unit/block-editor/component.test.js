@@ -1496,6 +1496,24 @@ describe('block editor sidebar workflow', () => {
       expect(sent.map(({ type, value }) => [type, value])).to.deep.equal([['setImageAlt', 'A cup'], ['setImageAlt', '']]);
     });
 
+    it('finds a model alt field\'s draft, so Decorative clears the typed text', async () => {
+      response = () => Response.json([{
+        ...model[0],
+        fields: [{ component: 'text', name: 'alt', label: 'Alt', ew: { selector: 'img[alt]' } }],
+      }]);
+      await selectHero();
+      const [alt] = element._fields;
+      element._draftAlt(alt, 'A cup');
+      const draft = element._session.drafts.get(`${JSON.stringify(alt.target)}:imageAltState`);
+      expect(draft.text).to.equal('A cup');
+      const apply = element._apply;
+      element._apply = async () => null;
+      try {
+        await element._toggleDecorative(alt, false, { currentTarget: {} });
+      } finally { element._apply = apply; }
+      expect(draft.text).to.equal(undefined);
+    });
+
     it('offers Add for a missing optional field and sends its plan against the selected block', async () => {
       response = () => Response.json([{
         ...model[0],

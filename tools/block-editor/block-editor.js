@@ -1591,10 +1591,15 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     }
   }
 
+  // The session keys drafts by target, which is not the field key for model fields.
+  _draftKey(field, property) {
+    return `${targetKey(field.target)}:${property}`;
+  }
+
   // Text identical to the stored alt is no edit, so visiting untouched whitespace-only alt keeps it. A text
   // input strips line breaks from its value, so the stripped form of a multi-line alt is no edit either.
   _altToken(field, text) {
-    const base = this._session.drafts.get(`${field.key}:${ALT_STATE}`)?.base ?? field[ALT_STATE];
+    const base = this._session.drafts.get(this._draftKey(field, ALT_STATE))?.base ?? field[ALT_STATE];
     const [src] = JSON.parse(this._session.value(field, ALT_STATE));
     const [, stored] = JSON.parse(base);
     if (text === stored || text === stored?.replace(/[\r\n]/g, '')) return JSON.stringify([src, stored]);
@@ -1611,7 +1616,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
   // Enter on unchanged text confirms a replaced image's alt text without writing it.
   _commitAlt(field, text, confirm = false) {
     const next = this._altToken(field, text);
-    const draft = this._session.drafts.get(`${field.key}:${ALT_STATE}`);
+    const draft = this._session.drafts.get(this._draftKey(field, ALT_STATE));
     if (confirm && next === (draft?.base ?? field[ALT_STATE])) return this._confirmAlt(field, next, draft);
     return this._commitValue(field, ALT_STATE, next, 'setImageAlt');
   }
@@ -1621,7 +1626,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     event.currentTarget.checked = rendered;
     const [src] = JSON.parse(this._session.value(field, ALT_STATE));
     const pending = this._commitValue(field, ALT_STATE, JSON.stringify([src, rendered ? null : '']), 'setImageAlt');
-    const draft = this._session.drafts.get(`${field.key}:${ALT_STATE}`);
+    const draft = this._session.drafts.get(this._draftKey(field, ALT_STATE));
     if (draft) delete draft.text;
     this.requestUpdate();
     return pending;
@@ -1657,7 +1662,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     const id = `ew-block-field-${field.key}`;
     const [, alt] = JSON.parse(this._session.value(field, ALT_STATE));
     const decorative = alt === '';
-    const typed = this._session.drafts.get(`${field.key}:${ALT_STATE}`)?.text;
+    const typed = this._session.drafts.get(this._draftKey(field, ALT_STATE))?.text;
     const validation = this._fieldValidation(`${field.key}-${decorative ? 'decorative' : 'alt'}`);
     const describedBy = validation.describedBy || nothing;
     return html`
