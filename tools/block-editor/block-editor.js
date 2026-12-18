@@ -11,7 +11,7 @@ import { createImagePreviews } from './image-preview.js';
 import { loadBlockModel, resetBlockModelCache } from './models.js';
 import {
   normalizeBlockName, buildBlockFieldDefinitions, resolveBlockFields,
-  processBlockOptions, resolveFieldOptions, sameTarget, blockFieldStructure, EditorSession, richProjection,
+  processBlockOptions, resolveFieldOptions, sameTarget, targetKey, blockFieldStructure, EditorSession, richProjection,
 } from './fields.js';
 import { richCapabilities } from './rich-html.js';
 import {
@@ -1264,17 +1264,22 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     return this._richLoading;
   }
 
+  // The session keys drafts by target, which is not the field key for model fields.
+  _richDraftKey(key) {
+    const field = this._fields.find((entry) => entry.key === key);
+    return `${field?.target ? targetKey(field.target) : key}:value`;
+  }
+
   _richChange(key, value) {
     const field = this._fields.find((entry) => entry.key === key);
     if (!field?.target || field.readOnly) return;
-    const draftKey = `${key}:value`;
-    if (!this._session.drafts.has(draftKey) && value === field.value) return;
+    if (!this._session.drafts.has(this._richDraftKey(key)) && value === field.value) return;
     this._session.drafts.get(this._session.draft(field, 'value', value)).rich = true;
     this.requestUpdate();
   }
 
   _discardRich(key) {
-    this._session.drafts.delete(`${key}:value`);
+    this._session.drafts.delete(this._richDraftKey(key));
     this.requestUpdate();
   }
 
@@ -1283,7 +1288,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
     const session = this._session;
     const connection = this._connection;
     const errorGeneration = this._fieldErrorGeneration;
-    const draftKey = `${key}:value`;
+    const draftKey = this._richDraftKey(key);
     const draft = session.drafts.get(draftKey);
     if (!draft) return this._fieldWriteQueue;
     draft.saveGeneration = (draft.saveGeneration ?? 0) + 1;
@@ -1330,7 +1335,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
       await editor?.updateComplete;
       const active = this.shadowRoot?.activeElement;
       if (!saveButton.isConnected || !document.hasFocus() || (active && active !== saveButton)) return;
-      if (!saveButton.disabled && this._session.drafts.has(`${key}:value`)) saveButton.focus();
+      if (!saveButton.disabled && this._session.drafts.has(this._richDraftKey(key))) saveButton.focus();
       else editor?.focusEditor?.();
     };
     const pending = this._saveRich(key);
@@ -1345,7 +1350,7 @@ Adapt the rows, cells, and labels to the actual selected library variant; do not
 
   _renderRichControl(field) {
     const capabilities = richCapabilities(field.schema);
-    const draft = this._session.drafts.get(`${field.key}:value`);
+    const draft = this._session.drafts.get(this._richDraftKey(field.key));
     const dirty = !!draft && draft.value !== draft.base;
     const discard = html`<button type="button" class="nx-form-btn-secondary"
       @click=${() => this._discardRich(field.key)}>Discard changes</button>`;

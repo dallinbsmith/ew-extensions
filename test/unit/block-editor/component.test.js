@@ -1001,6 +1001,29 @@ describe('block editor sidebar workflow', () => {
       expect(element._session.rich).to.equal(null);
     });
 
+    it('drafts, discards and saves model rich text under the field\'s own key', async () => {
+      response = () => Response.json([{
+        ...model[0],
+        fields: [
+          { component: 'richtext', name: 'body', label: 'Body', ew: { selector: ':scope > div:nth-child(2) > div', marks: ['strong'] } },
+        ],
+      }]);
+      element._loadRich = async () => {};
+      await selectHero();
+      const applied = [];
+      element._apply = async (request, change) => { applied.push(change); return null; };
+      const [{ key }] = element._fields;
+      const typed = '<p><strong>New body</strong></p>';
+      element._richChange(key, typed);
+      expect(element._session.drafts.get(element._richDraftKey(key))?.value).to.equal(typed);
+      element._discardRich(key);
+      expect(element._session.drafts.size).to.equal(0);
+      element._richChange(key, typed);
+      await element._saveRich(key);
+      expect(applied).to.have.length(1);
+      expect(applied[0]).to.include({ type: 'setCellHtml', value: typed });
+    });
+
     it('validates model fields, including attribute values, at their severity', async () => {
       response = () => Response.json([{
         ...model[0],
