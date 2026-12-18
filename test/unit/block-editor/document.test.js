@@ -237,6 +237,20 @@ describe('block editor live HTML replacement adapter', () => {
       }));
       expect(kicker.optional.error).to.equal('Adding this would change which content other fields edit.');
     });
+
+    it('refuses a remove that keeps another field\'s match count but moves it to different content', () => {
+      live = page('<div><div><h2>Optional</h2><p>First</p><p>Second</p><p>Third</p></div></div>');
+      select();
+      const [optional] = resolveModelFields(latest(), {
+        id: 'hero',
+        ew: { version: 1 },
+        fields: [
+          eyebrow({ template: '<h2>Eyebrow</h2>' }),
+          { component: 'text', name: 'body', label: 'Body', ew: { selector: ':scope > div > div > p:nth-child(3)' } },
+        ],
+      });
+      expect(optional.optional.error).to.equal('Removing this would change which content other fields edit.');
+    });
   });
 
   it('turns valid classes fields into variant groups and reports invalid ones once as fields', () => {

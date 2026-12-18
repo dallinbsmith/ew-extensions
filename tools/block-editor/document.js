@@ -278,6 +278,12 @@ function planOptional(root, { definitions, index, itemIndex, present }) {
   const before = counts(scopeOf(root));
   const copy = root.cloneNode(true);
   const scope = scopeOf(copy);
+  // Matched elements, not just counts: a positional selector can keep one match yet move to another element.
+  const bound = () => located.map((entry) => {
+    if (typeof entry !== 'string') return [];
+    try { return [...scope.querySelectorAll(modelSelector(entry))]; } catch { return null; }
+  });
+  const boundBefore = bound();
   const changes = [];
   if (present) {
     const place = locate(copy, scope.querySelector(modelSelector(located[index])));
@@ -326,7 +332,13 @@ function planOptional(root, { definitions, index, itemIndex, present }) {
   }
   const after = counts(scope);
   if (!present && after[index] !== 1) return { error: 'The ew.template does not match this field\'s ew.selector.' };
-  if (after.some((count, other) => other !== index && count !== before[other])) {
+  const boundAfter = bound();
+  const rebinds = (other) => {
+    const [was, now] = [boundBefore[other], boundAfter[other]];
+    if (was === null || now === null) return was !== now;
+    return was.length !== now.length || was.some((node, i) => node !== now[i]);
+  };
+  if (after.some((count, other) => other !== index && (count !== before[other] || rebinds(other)))) {
     return { error: `${present ? 'Removing' : 'Adding'} this would change which content other fields edit.` };
   }
   const value = definition.ew.default;
