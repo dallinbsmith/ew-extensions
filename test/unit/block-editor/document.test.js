@@ -1604,6 +1604,13 @@ describe('block editor live HTML replacement adapter', () => {
           await apply({ type: 'deleteBlockRow', target: latest().selectedBlock, rowIndex: 0 });
           expect(altStates()).to.deep.equal(['']);
         });
+
+        it('keeps Decorative on both the image and its copy when the row is duplicated', async () => {
+          select();
+          await setAlt('');
+          await apply({ type: 'duplicateBlockRow', target: latest().selectedBlock, rowIndex: 0 });
+          expect(altStates()).to.deep.equal(['', '', null]);
+        });
       });
 
       it('leaves an image without alt in the saved page as missing, and forgets a write the host refused', async () => {
