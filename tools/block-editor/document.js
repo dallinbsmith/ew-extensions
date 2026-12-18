@@ -21,6 +21,8 @@ const cleanLive = (doc) => {
 const parseLive = (html) => cleanLive(parse(html));
 const text = (value) => value.replace(/\s+/g, ' ').trim();
 const targetFor = (index, extra = {}) => ({ attribute: 'source-block', index, ...extra });
+// Marks, only while a write is built, an image this session wrote without alt.
+const NO_ALT = 'data-ew-no-alt';
 const sourceRows = new WeakMap();
 const sourceCells = new WeakMap();
 // The DA parser and ProseMirror load only when a rich text cell is written.
@@ -952,25 +954,39 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
     });
     return doc;
   };
-  // Records what an image write sends, so its reply reads back as written; the returned function undoes it.
+  const altGroups = (root) => Map.groupBy([...root.querySelectorAll('main img')], sourceOf);
+  // Marks images this session wrote without alt, so a row move, copy or delete carries that to their new place.
+  const markNoAlt = (doc) => {
+    altGroups(doc).forEach((group, src) => group.forEach((image, index) => {
+      if (!image.hasAttribute('alt') && keptAlt.get(occurrence(src, index)) === null) image.setAttribute(NO_ALT, '');
+    }));
+    return doc;
+  };
+  // Re-keys what is known about every image from the document about to be sent, since a row change shifts
+  // each image's place among those with its source, and records image writes; the returned function undoes it.
   const keepAlt = (element, changes) => {
     const before = new Map(keptAlt);
+    const written = new Set();
     changes.filter(({ type }) => type === 'setImageAlt' || type === 'setImage').forEach((change) => {
       const table = blockTable(element);
       const field = fieldElement(table, change.target);
       const image = field?.matches('img') ? field : field?.querySelector('img');
-      if (!image) return;
+      if (!image || image.hasAttribute('alt')) return;
       const src = sourceOf(image);
       const same = (root) => [...root.querySelectorAll('img')].filter((other) => sourceOf(other) === src);
       // Fields read a table copy of the block, so count the images with this source before the block too.
       const all = same(element.ownerDocument.querySelector('main') ?? element.ownerDocument);
       const first = all.findIndex((other) => element.contains(other));
       const earlier = first === -1 ? all.length : first;
-      const key = occurrence(src, earlier + same(table).indexOf(image));
-      if (!image.hasAttribute('alt')) keptAlt.set(key, null);
-      else if (image.getAttribute('alt') === '') keptAlt.set(key, '');
-      else keptAlt.delete(key);
+      written.add(occurrence(src, earlier + same(table).indexOf(image)));
     });
+    keptAlt.clear();
+    altGroups(element.ownerDocument).forEach((group, src) => group.forEach((image, index) => {
+      const key = occurrence(src, index);
+      if (image.getAttribute('alt') === '') keptAlt.set(key, '');
+      else if (!image.hasAttribute('alt') && (written.has(key) || image.hasAttribute(NO_ALT))) keptAlt.set(key, null);
+      image.removeAttribute(NO_ALT);
+    }));
     return () => {
       keptAlt.clear();
       before.forEach((alt, key) => keptAlt.set(key, alt));
@@ -1159,7 +1175,7 @@ export function createDocumentActions(sdk, { admin = 'https://admin.da.live', on
         const expected = { html: live.html, blockIndex: live.index };
         if (rich) auditRawCell(codec, rich);
         const sent = rich && codec.inspectCell(rich.value);
-        const doc = restoreAlt(parseLive(live.html));
+        const doc = markNoAlt(restoreAlt(parseLive(live.html)));
         const elements = sourceBlocks(doc);
         let element = elements[live.index];
         request.changes.forEach((change) => {

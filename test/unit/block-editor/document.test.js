@@ -1468,6 +1468,35 @@ describe('block editor live HTML replacement adapter', () => {
         expect(imageField().imageAltState).to.equal(JSON.stringify(['/media.png', '']));
       });
 
+      describe('across row changes', () => {
+        const altStates = () => latest().blocks[0].rows
+          .map((row) => JSON.parse(row.cells[0].fields.find(({ type }) => type === 'image').imageAltState)[1]);
+        beforeEach(() => {
+          live = original.replace('<h3>Second title</h3>', `<h3>Second title</h3>${plain}`);
+          dropEmptyAlt();
+        });
+
+        it('moves what is known about each image with its row', async () => {
+          savedPage('<picture><img src="/media.png" alt=""></picture>');
+          select();
+          await settle();
+          expect(altStates(), 'saved alt="" on every copy of the source').to.deep.equal(['', '']);
+          await setAlt(null);
+          expect(altStates()).to.deep.equal([null, '']);
+          await apply({ type: 'moveBlockRow', target: latest().selectedBlock, from: 0, to: 1 });
+          expect(altStates()).to.deep.equal(['', null]);
+          expect(sends().at(-1)[1]).to.not.include('data-ew-no-alt');
+        });
+
+        it('keeps Decorative on the image left after an earlier row is deleted', async () => {
+          select();
+          await apply({ type: 'setImageAlt', target: target({ rowIndex: 1, fieldIndex: 1 }), value: '' });
+          expect(altStates()).to.deep.equal([null, '']);
+          await apply({ type: 'deleteBlockRow', target: latest().selectedBlock, rowIndex: 0 });
+          expect(altStates()).to.deep.equal(['']);
+        });
+      });
+
       it('leaves an image without alt in the saved page as missing, and forgets a write the host refused', async () => {
         savedPage('<picture><img src="/media.png"></picture>');
         select();
